@@ -12,16 +12,15 @@ from ..usage_sources import CODEX_SEMANTICS, as_dict, native_tokens, snapshot, t
 from ..models import classify_failure
 from ..utils import PrefixId
 from .base import Harness, ProviderSession, project_identity
+from .codex import CodexProvider, _RolloutMeta, excluded_threads
 
 
 @lru_cache(maxsize=8192)
-def _cached_meta(path, size, mtime):
-    from .codex import CodexProvider
-    meta = CodexProvider._read_meta(path)
-    return meta.payload if meta else None
+def _cached_meta(path: Path, size: int, mtime: int) -> _RolloutMeta | None:
+    return CodexProvider._read_meta(path)
 
 
-def _meta(path: Path) -> dict | None:
+def _meta(path: Path) -> _RolloutMeta | None:
     try:
         stat = path.stat()
         return _cached_meta(path, stat.st_size, stat.st_mtime_ns)
@@ -35,13 +34,21 @@ def discover(home: Path) -> UsageDiscovery:
     by_rollout: dict[str, list[str]] = {}
     path_roots: dict[str, str] = {}
     identity = lru_cache(None)(project_identity)
+    inventories = []
     for name in ("sessions", "archived_sessions"):
         root = home / name
         paths, coverage = walk_sources(root, "codex")
         result.roots.append(coverage)
+        inventories.append((root, paths, coverage))
+    metas = {
+        path: roll for _, paths, _ in inventories
+        for path in paths if (roll := _meta(path)) is not None
+    }
+    excluded = excluded_threads(list(metas.values()), identity)
+    for root, paths, coverage in inventories:
         for path in paths:
-            meta = _meta(path)
-            if meta is None:
+            roll = metas.get(path)
+            if roll is None:
                 _, source = snapshot(path, root)
                 if source.status != "unreadable":
                     source.status = "excluded"
@@ -49,19 +56,21 @@ def discover(home: Path) -> UsageDiscovery:
                 source.reasons.append("session_metadata_unavailable")
                 result.sources.append(source)
                 continue
-            sid = meta.get("id") or meta["session_id"]
-            project, worktree = identity(meta["cwd"])
+            sid = roll.thread_id
+            if sid in excluded:
+                coverage.discovered_sources -= 1
+                continue
+            meta = roll.payload
+            project, worktree = identity(roll.cwd)
             src = as_dict(meta.get("source"))
             subagent = as_dict(src.get("subagent"))
             spawn = as_dict(subagent.get("thread_spawn"))
-            parent = meta.get("parent_thread_id") or spawn.get("parent_thread_id")
+            parent = roll.parent_thread_id
             raw_role = meta.get("agent_role") or meta.get("agent_type") or spawn.get("agent_role") or meta.get("agent_path") or spawn.get("agent_path")
             role = meta.get("agent_role") or meta.get("agent_type") or spawn.get("agent_role") or meta.get("agent_path") or spawn.get("agent_path")
             role = role if isinstance(role, str) else None
-            parent = parent if isinstance(parent, str) else None
             relation = "dispatched" if parent else "subagent_parent_unavailable" if subagent or meta.get("thread_source") == "subagent" else "independent"
-            rollout = path.stem[-36:]
-            by_rollout.setdefault(rollout, []).append(str(path))
+            by_rollout.setdefault(roll.rollout_id, []).append(str(path))
             path_roots[str(path)] = str(root)
             prior = grouped.get(sid)
             if prior:

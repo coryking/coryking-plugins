@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import orjson
 
 from .._codex_resume import NOISE_PREFIXES
+from .._project_visibility import is_hidden_path
 from ..models import (
     AssistantMessageModel,
     AssistantTranscriptEntry,
@@ -40,6 +42,46 @@ class _RolloutMeta:
     history_base_offset: int | None
     history_start_ordinal: int | None
     payload: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def parent_thread_id(self) -> str | None:
+        source = self.payload.get("source")
+        subagent = source.get("subagent") if isinstance(source, dict) else None
+        spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+        parent = self.payload.get("parent_thread_id") or (
+            spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+        )
+        return parent if isinstance(parent, str) else None
+
+
+def excluded_threads(
+    metas: Sequence[_RolloutMeta],
+    identity: Callable[[str], tuple[str, str | None]],
+) -> set[str]:
+    """Find threads excluded by project markers or inherited history."""
+    marked = lru_cache(maxsize=None)(is_hidden_path)
+    excluded = {
+        meta.thread_id for meta in metas
+        if marked(meta.cwd) or marked(identity(meta.cwd)[0])
+    }
+    if not excluded:
+        return excluded
+
+    # One logical thread can have several physical heads. A marked head hides
+    # the whole thread, including continuations and forks stored elsewhere.
+    thread_by_rollout = {meta.rollout_id: meta.thread_id for meta in metas}
+    descendants: dict[str, set[str]] = defaultdict(set)
+    for meta in metas:
+        history_thread = thread_by_rollout.get(meta.history_base_id) if meta.history_base_id else None
+        for ancestor in (history_thread, meta.payload.get("forked_from_id"), meta.parent_thread_id):
+            if isinstance(ancestor, str):
+                descendants[ancestor].add(meta.thread_id)
+    pending = list(excluded)
+    while pending:
+        children = descendants[pending.pop()] - excluded
+        excluded.update(children)
+        pending.extend(children)
+    return excluded
 
 
 class CodexProvider:
@@ -74,6 +116,7 @@ class CodexProvider:
                 return None
             history = payload.get("history_base")
             history = history if isinstance(history, dict) else {}
+            history_base = history.get("thread_id")
             return _RolloutMeta(
                 # Rollout id is the filename UUID. SessionMeta.id is the stable
                 # logical thread id and can survive a revert to a new rollout.
@@ -81,7 +124,7 @@ class CodexProvider:
                 thread_id=thread_id,
                 path=path,
                 cwd=str(Path(cwd).expanduser().resolve()),
-                history_base_id=history.get("thread_id"),
+                history_base_id=history_base if isinstance(history_base, str) else None,
                 history_base_offset=history.get("end_byte_offset"),
                 history_start_ordinal=payload.get("subagent_history_start_ordinal"),
                 payload=payload,
@@ -96,6 +139,9 @@ class CodexProvider:
             else None
         )
         metas = [meta for path in self._rollout_paths() if (meta := self._read_meta(path))]
+        identity = lru_cache(maxsize=None)(shared_project_identity)
+        excluded = excluded_threads(metas, identity)
+        metas = [meta for meta in metas if meta.thread_id not in excluded]
         by_id = {meta.rollout_id: meta for meta in metas}
 
         def lineage(meta: _RolloutMeta) -> tuple[Path, ...]:
@@ -118,20 +164,16 @@ class CodexProvider:
             if prior is None or meta.path.stat().st_mtime > prior.path.stat().st_mtime:
                 heads[meta.thread_id] = meta
 
-        @lru_cache(maxsize=None)
-        def project_identity(cwd: str) -> tuple[str, str | None]:
-            return shared_project_identity(cwd)
-
         refs = [
             ProviderSession(
                 session_id=PrefixId(meta.thread_id),
                 paths=lineage(meta),
-                project_path=project_identity(meta.cwd)[0],
-                worktree=project_identity(meta.cwd)[1],
+                project_path=identity(meta.cwd)[0],
+                worktree=identity(meta.cwd)[1],
                 harness=self.harness,
             )
             for meta in heads.values()
-            if wanted is None or project_identity(meta.cwd)[0] in wanted
+            if wanted is None or identity(meta.cwd)[0] in wanted
         ]
         return refs
 
