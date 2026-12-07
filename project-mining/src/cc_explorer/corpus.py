@@ -33,6 +33,7 @@ from typing import Optional, Protocol, Sequence
 
 import orjson
 
+from ._project_visibility import is_hidden_path
 from .providers import Harness, parse_harnesses, providers_for
 from .providers.codex import CodexProvider
 from .subagents import resolve_subagents_dir
@@ -254,6 +255,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         return main
 
     pooled: dict[str, ProjectInfo] = {}
+    marked = lru_cache(maxsize=None)(is_hidden_path)
     for enc in encoded_dirs:
         # One sorted enumeration of the dir, reused for cwd recovery + counts.
         jsonls = sorted(enc.glob("*.jsonl"))
@@ -263,6 +265,8 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         if not cwd:
             continue
         repo = main_worktree(cwd)
+        if marked(cwd) or marked(repo):
+            continue
 
         proj = pooled.get(repo)
         if proj is None:

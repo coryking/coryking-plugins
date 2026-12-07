@@ -549,14 +549,19 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
         _find_project_dir,
         _get_worktree_paths,
     )
+    from cc_explorer._project_visibility import is_hidden_path
 
     project_path_resolved = str(Path(project_path).expanduser().resolve())
     canonical = _canonicalize_path(project_path_resolved)
+    if is_hidden_path(canonical):
+        return {}
 
     # Worktree paths from `git worktree list --porcelain`. The main worktree
     # is always first in git's output — we use that ordering to decide which
     # sessions are "main" (worktree=None) vs labeled.
     worktree_paths = _get_worktree_paths(canonical)
+    if worktree_paths and is_hidden_path(worktree_paths[0]):
+        return {}
 
     # Fallback: no git / not a repo / scan failed → single-dir behavior.
     if not worktree_paths:
@@ -571,6 +576,8 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
     result: dict[PrefixId, ConversationRef] = {}
     seen_dirs: set[Path] = set()
     for i, wt_path in enumerate(worktree_paths):
+        if is_hidden_path(wt_path):
+            continue
         claude_dir = _find_project_dir(wt_path)
         if claude_dir is None or not claude_dir.exists():
             continue
@@ -590,7 +597,9 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
     # entry, so the loop above never reaches them. They belong to this repo by
     # path structure — recover and merge them so every tool (search, listing,
     # activity) sees the full session population, not just live worktrees.
-    for enc_dir, _wt_cwd, wt_name in _orphan_worktree_dirs(canonical, seen_dirs):
+    for enc_dir, wt_cwd, wt_name in _orphan_worktree_dirs(canonical, seen_dirs):
+        if is_hidden_path(wt_cwd):
+            continue
         for jsonl in enc_dir.glob("*.jsonl"):
             session_id = PrefixId(jsonl.stem)
             if session_id not in result:

@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 
+from .._project_visibility import is_hidden_path
 from ..conversion import validate_provenance
 from ..parser import _STRUCTURAL_LINE_TYPES, create_transcript_entry
 from ..models import UserOrigin, classify_failure
@@ -28,6 +29,7 @@ def discover(selectors=None) -> UsageDiscovery:
     projects = {directory: _cached_cwd(tuple(files), tuple(_version(p) for p in files)) for directory, files in by_directory.items()}
     grouped: dict[str, ProviderSession] = {}
     identity = lru_cache(None)(project_identity)
+    marked = lru_cache(None)(is_hidden_path)
     for path in paths:
         relative = path.relative_to(root)
         if not relative.parts:
@@ -41,6 +43,9 @@ def discover(selectors=None) -> UsageDiscovery:
             result.sources.append(SourceCoverage(path=str(path), root=str(root), status="excluded", reasons=["project_metadata_unavailable"]))
             continue
         project, worktree = identity(cwd)
+        if marked(cwd) or marked(project):
+            coverage.discovered_sources -= 1
+            continue
         parent = None
         role = None
         relation = "independent"

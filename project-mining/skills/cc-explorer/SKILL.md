@@ -23,6 +23,8 @@ Inspect available tool names first; load only needed descriptions. In code-mode 
 
 Choose `role` deliberately: `user` for human/orchestration messages, `assistant` for agent actions/results, `all` for both. A user-role turn may be a teammate message; it is not automatically a human instruction. Search defaults to `all`. Use `hide` to exclude categories and `truncate`, `limit`, and `max_chars` to bound excerpts. Zero matches are useful information, not a reason to repeat the same call.
 
+To opt a local project out of cc-explorer, place an empty `.cc-explorer-ignore` file in its root. Discovery, search, direct session lookups and accounting respect the marker for recorded working directories and known Git worktrees. The marker controls cc-explorer visibility. Each harness still controls its own transcript storage.
+
 Adapt the next read to the remaining uncertainty. A correction, pronoun, conflicting account, or quoted earlier answer calls for wider context. Stop when the question is supported or the missing evidence is clear; no fixed call count determines when to stop or escalate. Escalate with the actual conflict, failed approach, and source packet, so a stronger model can inspect rather than restart blindly.
 
 ## Verify and answer
