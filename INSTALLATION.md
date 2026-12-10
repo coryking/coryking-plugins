@@ -38,7 +38,7 @@ Start a new Claude Code session after installation.
 
 The history tools in project-mining use `uv` to run a Python 3.11+ MCP server. `uv` must be available in the execution environment. The other plugins primarily provide skills and agent workflows; their required tools depend on the task.
 
-cc-explorer reads the Claude Code and Codex records available on the machine running its server. Installing the plugin does not transfer conversation history between computers. Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
+cc-explorer reads the Claude Code and Codex records available on the machine running its server. Installing the plugin does not transfer conversation history between computers. To also read another store of Codex-format rollouts, such as an app that keeps its agent transcripts that way, set `CC_EXPLORER_CODEX_HOMES` to its folder (a path list) in the server's environment. Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
 
 After installation, skills become available in a new chat or session. If tools are unavailable, check that the plugin is installed and enabled, that any required runtime is available, and that you started a new session. Optional session interviews additionally require a compatible resume operation; ordinary history search does not. See the bundled [conversation-copy guide](project-mining/skills/cc-explorer/references/conversation-copies.md).
 

@@ -92,12 +92,17 @@ class CodexProvider:
     def __init__(self, codex_home: Path | None = None) -> None:
         configured = os.environ.get("CODEX_HOME")
         self.home = (codex_home or (Path(configured) if configured else Path.home() / ".codex"))
+        # Other rollout-format stores, such as an app that keeps its own agent
+        # transcripts in Codex's format: searched beside the Codex home.
+        extra = os.environ.get("CC_EXPLORER_CODEX_HOMES", "") if codex_home is None else ""
+        self.extra_homes = [Path(p).expanduser() for p in extra.split(os.pathsep) if p]
 
     def _rollout_paths(self) -> Iterable[Path]:
-        for root_name in ("sessions", "archived_sessions"):
-            root = self.home / root_name
-            if root.is_dir():
-                yield from root.rglob("*.jsonl")
+        for home in (self.home, *self.extra_homes):
+            for root_name in ("sessions", "archived_sessions"):
+                root = home / root_name
+                if root.is_dir():
+                    yield from root.rglob("*.jsonl")
 
     @staticmethod
     def _read_meta(path: Path) -> _RolloutMeta | None:
@@ -416,6 +421,12 @@ class CodexProvider:
             if role == "user":
                 if not allow_user:
                     return None
+                # An embedding app can send the human's words
+                # inside a large context envelope and records the words alone.
+                editor = data.get("editor")
+                said = editor.get("question_text") if isinstance(editor, dict) else None
+                if isinstance(said, str) and said.strip():
+                    text = f"{said}\n\n[+ editor context]"
                 return HumanEntry(
                     **base,
                     type="user",
