@@ -456,3 +456,33 @@ def test_opaque_dispatch_argument_is_preserved_without_claiming_recovery(tmp_pat
     assert call.input["message"] == opaque
     assert opaque in entry.display(0)
     assert "unavailable" not in entry.display(0)
+
+
+def test_extra_rollout_stores_are_discovered_beside_the_codex_home(tmp_path: Path, monkeypatch) -> None:
+    home, app = tmp_path / "codex", tmp_path / "app-transcripts"
+    mine, theirs = "01a04576-fee2-7ee0-a898-58bb50387cc5", "0b6f1c2a-3d4e-5f60-8a9b-0c1d2e3f4a5b"
+    _write_rollout(home / "sessions/2026/08/27" / f"rollout-date-{mine}.jsonl", _meta(mine, "/repo/example"))
+    _write_rollout(app / "sessions/2026/08/27" / f"rollout-date-{theirs}.jsonl", _meta(theirs, "/repo/app"))
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("CC_EXPLORER_CODEX_HOMES", str(app))
+
+    found = {r.session_id.full for r in CodexProvider().discover_sessions()}
+
+    assert found == {mine, theirs}
+    assert {r.session_id.full for r in CodexProvider(home).discover_sessions()} == {mine}
+
+
+def test_an_app_envelope_shows_the_human_words_it_recorded(tmp_path: Path) -> None:
+    thread = "01a04576-fee2-7ee0-a898-58bb50387cc5"
+    rollout = tmp_path / "sessions/2026/08/27" / f"rollout-date-{thread}.jsonl"
+    envelope = _line("2026-08-27T12:00:01Z", 1, "response_item", {
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "Editor context at send time\n{...a large JSON...}"}],
+    })
+    envelope["editor"] = {"kind": "envelope", "question_text": "Tighten the second line"}
+    _write_rollout(rollout, _meta(thread, "/repo/app"), envelope)
+
+    (entry,) = CodexProvider(tmp_path).load_transcript((rollout,))
+
+    assert isinstance(entry, HumanEntry)
+    assert entry.message.content[0].text == "Tighten the second line\n\n[+ editor context]"
