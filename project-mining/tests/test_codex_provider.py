@@ -486,3 +486,29 @@ def test_an_app_envelope_shows_the_human_words_it_recorded(tmp_path: Path) -> No
 
     assert isinstance(entry, HumanEntry)
     assert entry.message.content[0].text == "Tighten the second line\n\n[+ editor context]"
+
+
+def test_deleted_codex_worktree_belongs_to_its_repo(tmp_path):
+    """Otherwise every deleted worktree is a project sharing the repo's name."""
+    from cc_explorer.providers.codex_usage import discover
+
+    home = tmp_path / "codex"
+    repo = tmp_path / "projects/app"
+    day = home / "sessions/2026/01/02"
+    day.mkdir(parents=True)
+    checkouts = {
+        "1": (str(repo), "https://example.com/app.git"),
+        "2": (str(tmp_path / ".codex/worktrees/ab12/app"), "https://example.com/app.git"),
+        "3": (str(tmp_path / ".codex/worktrees/cd34/app"), "https://example.com/unrelated.git"),
+    }
+    for digit, (cwd, url) in checkouts.items():
+        thread = f"{digit * 8}-0000-7000-8000-000000000000"
+        (day / f"rollout-2026-01-02T00-00-00-{thread}.jsonl").write_text(json.dumps({
+            "type": "session_meta", "timestamp": "2026-01-02T00:00:00Z",
+            "payload": {"id": thread, "cwd": cwd, "git": {"repository_url": url}},
+        }) + "\n")
+
+    expected = {"1": str(repo), "2": str(repo), "3": checkouts["3"][0]}
+    browsing = CodexProvider(home).discover_sessions()
+    assert {s.session_id.full[0]: s.project_path for s in browsing} == expected
+    assert {s.session_id.full[0]: s.project_path for s in discover(home).sessions} == expected

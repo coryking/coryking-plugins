@@ -12,8 +12,8 @@ from ..usage_sources import CODEX_SEMANTICS, as_dict, native_tokens, snapshot, t
 from ..models import classify_failure
 from ..rollouts import rollout_id, stat_rollout
 from ..utils import PrefixId
-from .base import Harness, ProviderSession, project_identity
-from .codex import CodexProvider, _RolloutMeta, excluded_threads
+from .base import Harness, ProviderSession
+from .codex import CodexProvider, _RolloutMeta, excluded_threads, rollout_identity
 
 
 @lru_cache(maxsize=8192)
@@ -34,7 +34,6 @@ def discover(home: Path) -> UsageDiscovery:
     grouped: dict[str, ProviderSession] = {}
     by_rollout: dict[str, list[str]] = {}
     path_roots: dict[str, str] = {}
-    identity = lru_cache(None)(project_identity)
     inventories = []
     for name in ("sessions", "archived_sessions"):
         root = home / name
@@ -45,6 +44,7 @@ def discover(home: Path) -> UsageDiscovery:
         path: roll for _, paths, _ in inventories
         for path in paths if (roll := _meta(path)) is not None
     }
+    identity = rollout_identity(metas.values())
     excluded = excluded_threads(list(metas.values()), identity)
     for root, paths, coverage in inventories:
         for path in paths:

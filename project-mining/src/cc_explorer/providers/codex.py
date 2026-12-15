@@ -55,6 +55,44 @@ class _RolloutMeta:
         )
         return parent if isinstance(parent, str) else None
 
+    @property
+    def repository_url(self) -> str | None:
+        git = self.payload.get("git")
+        url = git.get("repository_url") if isinstance(git, dict) else None
+        return url if isinstance(url, str) else None
+
+
+def rollout_identity(
+    metas: Iterable[_RolloutMeta],
+) -> Callable[[str], tuple[str, str | None]]:
+    """`project_identity`, also folding deleted Codex worktrees into their repo.
+
+    Codex checks a repo out at `<home>/worktrees/<id>/<repo name>`, a path that
+    does not say where the repo is. Once the worktree is deleted git can't say
+    either, so match its recorded remote and name to a project that has both.
+    """
+    metas = list(metas)
+    resolve = lru_cache(maxsize=None)(shared_project_identity)
+
+    def worktree_name(path: str) -> str | None:
+        _, marker, rest = path.partition("/.codex/worktrees/")
+        parts = rest.split("/")
+        return parts[1] if marker and len(parts) > 1 else None
+
+    repos: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for meta in metas:
+        project = resolve(meta.cwd)[0]
+        if meta.repository_url and worktree_name(project) is None:
+            repos[meta.repository_url, Path(project).name].add(project)
+    folded: dict[str, tuple[str, str | None]] = {}
+    for meta in metas:
+        name = worktree_name(resolve(meta.cwd)[0])
+        if name and meta.repository_url:
+            candidates = repos.get((meta.repository_url, name), set())
+            if len(candidates) == 1:
+                folded[meta.cwd] = (next(iter(candidates)), name)
+    return lambda cwd: folded.get(cwd) or resolve(cwd)
+
 
 def excluded_threads(
     metas: Sequence[_RolloutMeta],
@@ -149,7 +187,7 @@ class CodexProvider:
             else None
         )
         metas = [meta for path in self._rollout_paths() if (meta := self._read_meta(path))]
-        identity = lru_cache(maxsize=None)(shared_project_identity)
+        identity = rollout_identity(metas)
         excluded = excluded_threads(metas, identity)
         metas = [meta for meta in metas if meta.thread_id not in excluded]
         by_id = {meta.rollout_id: meta for meta in metas}
