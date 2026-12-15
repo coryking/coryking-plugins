@@ -21,10 +21,13 @@ path, so the prefilter can only ever over-select, never drop a true hit.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -34,8 +37,10 @@ from typing import Optional, Protocol, Sequence
 import orjson
 
 from ._project_visibility import is_hidden_path
+from .parser import report_damaged
 from .providers import Harness, parse_harnesses, providers_for
 from .providers.codex import CodexProvider
+from .rollouts import RolloutDamaged, open_rollout, readable_in_place, stat_rollout
 from .subagents import resolve_subagents_dir
 from .utils import PrefixId
 
@@ -294,7 +299,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
             pooled[repo] = proj
         proj.session_count += 1
         try:
-            mtime = datetime.fromtimestamp(ref.path.stat().st_mtime, tz=timezone.utc)
+            mtime = datetime.fromtimestamp(stat_rollout(ref.path).st_mtime, tz=timezone.utc)
         except OSError:
             continue
         if proj.last_active is None or mtime > proj.last_active:
@@ -409,11 +414,22 @@ class Corpus:
 
         def written(ref: SessionRef) -> bool:
             try:
-                return max(p.stat().st_mtime for p in ref.paths or (ref.path,)) >= lo_ts
+                return max(stat_rollout(p).st_mtime for p in ref.paths or (ref.path,)) >= lo_ts
             except OSError:
                 return False
 
         return Corpus([r for r in self.refs if written(r)])
+
+    def newest_first(self) -> "Corpus":
+        """The same refs ordered by last write, most recent first."""
+
+        def written(ref: SessionRef) -> float:
+            try:
+                return stat_rollout(ref.path).st_mtime
+            except OSError:
+                return 0.0
+
+        return Corpus(sorted(self.refs, key=written, reverse=True))
 
     def narrow_to_ids(self, ids: Sequence[str]) -> "Corpus":
         """Refs whose session id matches any of the given ids/prefixes."""
@@ -615,6 +631,9 @@ def _rg_path() -> Optional[str]:
 # this leaves generous headroom for the command itself and the environment.
 _ARGV_BUDGET = 400_000
 
+# Decoded bytes handed to rg per write when a compressed rollout is piped in.
+_PIPE_CHUNK = 1 << 17
+
 
 class RgScanner:
     """File-level prefilter via ripgrep over raw JSONL bytes.
@@ -624,6 +643,11 @@ class RgScanner:
     code 0/1 = matched/none; anything else raises ScannerError (a pattern the
     rust regex engine rejects, or an I/O failure mid-scan whose partial output
     can't be trusted as a superset).
+
+    Compressed rollouts are decoded here and piped to rg. `rg --search-zip`
+    would need a `zstd` binary on PATH, and without one it searches the
+    compressed bytes and reports "no match"; it also fails the whole scan over
+    one damaged file.
     """
 
     def __init__(self, rg: str) -> None:
@@ -632,10 +656,9 @@ class RgScanner:
     def files_with_match(
         self, patterns: Sequence[str], files: Sequence[Path]
     ) -> set[Path]:
-        hits: set[Path] = set()
-        for line in self._run(["--files-with-matches"], patterns, files):
-            if line:
-                hits.add(Path(line))
+        lines, piped = self._run(["--files-with-matches"], patterns, files)
+        hits = {Path(line) for line in lines if line}
+        hits.update(f for f, out in piped.items() if out)
         return hits
 
     def lines_with_match(
@@ -651,22 +674,29 @@ class RgScanner:
         hits: dict[Path, list[int]] = {}
         flags = ["--byte-offset", "--null", "--no-heading", "--with-filename",
                  "--max-columns", "1"]
-        for line in self._run(flags, patterns, files):
-            path, sep, rest = line.partition("\0")
-            if not sep:
-                continue
+        lines, piped = self._run(flags, patterns, files)
+        rows = [(Path(path), rest) for path, sep, rest in
+                (line.partition("\0") for line in lines) if sep]
+        rows += [(f, line.partition("\0")[2]) for f, out in piped.items() for line in out]
+        for path, rest in rows:
             offset, _, _ = rest.partition(":")
             if offset.isdigit():
-                hits.setdefault(Path(path), []).append(int(offset))
+                hits.setdefault(path, []).append(int(offset))
         return hits
 
     def _run(
         self, flags: list[str], patterns: Sequence[str], files: Sequence[Path]
-    ) -> list[str]:
-        """rg's stdout lines over `files`, batched under the argv budget."""
+    ) -> tuple[list[str], dict[Path, list[str]]]:
+        """rg's stdout lines over `files`: plain files together, compressed each."""
         out: list[str] = []
         if not files or not patterns:
-            return out
+            return out, {}
+        # Asked of the disk, not the name: a rollout listed as plain may have been
+        # compressed since, and rg fails a whole batch over one missing file.
+        plain: list[Path] = []
+        piped: list[Path] = []
+        for f in files:
+            (plain if readable_in_place(f) else piped).append(f)
 
         base = [self._rg, *flags, "--ignore-case", "--no-messages", "--no-config"]
         for p in patterns:
@@ -694,7 +724,7 @@ class RgScanner:
 
         batch: list[str] = []
         size = 0
-        for f in files:
+        for f in plain:
             s = str(f)
             batch.append(s)
             size += len(s) + 1
@@ -702,7 +732,62 @@ class RgScanner:
                 run(batch)
                 batch, size = [], 0
         run(batch)
-        return out
+        return out, self._run_piped([*base, "-"], piped)
+
+    @staticmethod
+    def _run_piped(command: list[str], files: Sequence[Path]) -> dict[Path, list[str]]:
+        """{file: rg's stdout lines} with each file's decoded bytes on rg's stdin."""
+
+        def scan(path: Path) -> tuple[list[str], bool]:
+            damaged = False
+            try:
+                stream = open_rollout(path)
+            except FileNotFoundError:
+                return [], False  # deleted since it was listed
+            # rg's output goes to a file so that neither side can block the other.
+            with stream, tempfile.TemporaryFile() as found:
+                rg = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=found, stderr=subprocess.PIPE
+                )
+                assert rg.stdin is not None
+                try:
+                    # read1: a full-size read would drop the good bytes before damage.
+                    while chunk := stream.read1(_PIPE_CHUNK):  # type: ignore[attr-defined]
+                        rg.stdin.write(chunk)
+                except RolloutDamaged:
+                    damaged = True
+                except BrokenPipeError:
+                    pass  # rg stopped at its first match, or rejected the pattern
+                except BaseException:
+                    rg.kill()
+                    raise
+                finally:
+                    _, stderr = rg.communicate()
+                if rg.returncode not in (0, 1):
+                    raise ScannerError(
+                        f"rg exited {rg.returncode}: "
+                        f"{stderr.decode(errors='replace').strip()[:500]}"
+                    )
+                found.seek(0)
+                return found.read().decode(errors="replace").splitlines(), damaged
+
+        hits: dict[Path, list[str]] = {}
+        if not files:
+            return hits
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            try:
+                for path, (lines, damaged) in zip(files, pool.map(scan, files)):
+                    if damaged:
+                        report_damaged(path)
+                    if lines:
+                        hits[path] = lines
+            except OSError as e:
+                pool.shutdown(cancel_futures=True)
+                raise ScannerError(str(e))
+            except ScannerError:
+                pool.shutdown(cancel_futures=True)
+                raise
+        return hits
 
 
 class PyScanner:
@@ -726,13 +811,16 @@ class PyScanner:
         hits: set[Path] = set()
         for f in files:
             try:
-                with open(f, "r", encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
+                with open_rollout(f) as fh:
+                    for raw in fh:
+                        line = raw.decode("utf-8", errors="replace")
                         if any(rx.search(line) for rx in compiled):
                             hits.add(f)
                             break
             except FileNotFoundError:
                 continue
+            except RolloutDamaged:
+                report_damaged(f)
             except OSError as e:
                 raise ScannerError(str(e))
         return hits

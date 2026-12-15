@@ -10,9 +10,10 @@ from .._codex_resume import NOISE_PREFIXES
 from ..usage_models import Observation, Signal, SessionUsage, UsageDiscovery
 from ..usage_sources import CODEX_SEMANTICS, as_dict, native_tokens, snapshot, timestamp, walk_sources
 from ..models import classify_failure
+from ..rollouts import rollout_id, stat_rollout
 from ..utils import PrefixId
-from .base import Harness, ProviderSession, project_identity
-from .codex import CodexProvider, _RolloutMeta, excluded_threads
+from .base import Harness, ProviderSession
+from .codex import CodexProvider, _RolloutMeta, excluded_threads, rollout_identity
 
 
 @lru_cache(maxsize=8192)
@@ -22,7 +23,7 @@ def _cached_meta(path: Path, size: int, mtime: int) -> _RolloutMeta | None:
 
 def _meta(path: Path) -> _RolloutMeta | None:
     try:
-        stat = path.stat()
+        stat = stat_rollout(path)
         return _cached_meta(path, stat.st_size, stat.st_mtime_ns)
     except OSError:
         return None
@@ -33,7 +34,6 @@ def discover(home: Path) -> UsageDiscovery:
     grouped: dict[str, ProviderSession] = {}
     by_rollout: dict[str, list[str]] = {}
     path_roots: dict[str, str] = {}
-    identity = lru_cache(None)(project_identity)
     inventories = []
     for name in ("sessions", "archived_sessions"):
         root = home / name
@@ -44,6 +44,7 @@ def discover(home: Path) -> UsageDiscovery:
         path: roll for _, paths, _ in inventories
         for path in paths if (roll := _meta(path)) is not None
     }
+    identity = rollout_identity(metas.values())
     excluded = excluded_threads(list(metas.values()), identity)
     for root, paths, coverage in inventories:
         for path in paths:
@@ -107,7 +108,7 @@ def load(ref: ProviderSession, snapshots=None) -> SessionUsage:
         cov.owning_session = result.identity
         result.sources.append(cov)
         meta = as_dict(next((r.get("payload") for r, _ in records if r.get("type") == "session_meta"), {}))
-        execution = path.stem[-36:]
+        execution = rollout_id(path)
         start = meta.get("subagent_history_start_ordinal")
         fork_start = meta.get("forked_from_ordinal_exclusive")
         if start is None and meta.get("forked_from_id"):

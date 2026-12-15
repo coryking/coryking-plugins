@@ -8,6 +8,7 @@ from typing import Any
 
 import orjson
 
+from .rollouts import RolloutDamaged, measure, open_rollout, rollout_names
 from .usage_models import Locator, Observation, RootCoverage, SourceCoverage, Tokens
 
 CORE = ("uncached_input", "cache_read_input", "cache_creation_input", "output")
@@ -49,7 +50,7 @@ def walk_sources(root: Path, harness: str) -> tuple[list[Path], RootCoverage]:
         coverage.status = "partial"
         coverage.reasons.append(f"enumeration_failed:{exc.filename}")
     for directory, _, files in os.walk(root, onerror=onerror):
-        paths.extend(Path(directory) / name for name in files if name.endswith(".jsonl"))
+        paths.extend(Path(directory) / name for name in rollout_names(files))
     coverage.discovered_sources = len(paths)
     return sorted(paths), coverage
 
@@ -59,21 +60,29 @@ def snapshot(path: Path, root: Path, observed: SourceCoverage | None = None) -> 
 
     No persistent parsing cache: every call captures fresh bounds and diagnostics.
     An in-place rewrite or truncation detected during reading remains partial.
+    Sizes and offsets describe the JSONL, whether or not the file is compressed.
     """
     cov = SourceCoverage(path=str(path), root=str(root))
     records: list[tuple[dict, Locator]] = []
     try:
-        with path.open("rb") as stream:
+        with open_rollout(path) as stream:
             stat = os.fstat(stream.fileno())
-            cov.observed_size = observed.observed_size if observed and observed.observed_size is not None else stat.st_size
+            size, damaged = measure(stream)
+            if damaged:
+                cov.status = "partial"
+                cov.reasons.append("compressed_source_damaged")
+            cov.observed_size = observed.observed_size if observed and observed.observed_size is not None else size
             cov.observed_mtime_ns = observed.observed_mtime_ns if observed else stat.st_mtime_ns
-            if observed and (stat.st_size, stat.st_mtime_ns) != (observed.observed_size, observed.observed_mtime_ns):
+            if observed and (size, stat.st_mtime_ns) != (observed.observed_size, observed.observed_mtime_ns):
                 cov.status = "partial"
                 cov.reasons.append("source_changed_between_snapshot_reads")
             number = 0
             while stream.tell() < cov.observed_size:
                 start = stream.tell()
-                line = stream.readline(cov.observed_size - start)
+                try:
+                    line = stream.readline(cov.observed_size - start)
+                except RolloutDamaged:
+                    break
                 number += 1
                 cov.read_boundary = stream.tell()
                 if not line.endswith(b"\n"):
