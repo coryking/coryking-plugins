@@ -38,7 +38,17 @@ Start a new Claude Code session after installation.
 
 The history tools in project-mining use `uv` to run a Python 3.11+ MCP server. `uv` must be available in the execution environment. The other plugins primarily provide skills and agent workflows; their required tools depend on the task.
 
-cc-explorer reads the Claude Code and Codex records available on the machine running its server. Installing the plugin does not transfer conversation history between computers. To also read another store of Codex-format rollouts, such as an app that keeps its agent transcripts that way, set `CC_EXPLORER_CODEX_HOMES` to its folder (a path list) in the server's environment. Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
+By default, cc-explorer reads the Claude Code and Codex records on the machine running its server. To also read another store of Codex-format rollouts, such as an app that keeps its agent transcripts that way, set `CC_EXPLORER_CODEX_HOMES` to its folder (a path list) in the server's environment.
+
+To search history on your other computers as well, install the plugin on each one and set `CC_EXPLORER_HOSTS` in the server's environment to a comma-separated list of SSH hosts. Each computer reads its own files over your existing SSH setup; nothing is copied, and a computer that is unreachable is named in the results.
+
+```text
+CC_EXPLORER_HOSTS=laptop=my-ssh-alias,workstation
+```
+
+Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end, and `CC_EXPLORER_HOST_TIMEOUT` (default 120 seconds) limits how long a search waits for other computers.
+
+Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
 
 After installation, skills become available in a new chat or session. If tools are unavailable, check that the plugin is installed and enabled, that any required runtime is available, and that you started a new session. Optional session interviews additionally require a compatible resume operation; ordinary history search does not. See the bundled [conversation-copy guide](project-mining/skills/cc-explorer/references/conversation-copies.md).
 

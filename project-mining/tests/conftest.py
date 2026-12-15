@@ -1,11 +1,17 @@
 """Shared test fixtures."""
 
+import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+# The developer's own settings would point tests at real transcripts and real
+# machines. Cleared before the server module is imported, which reads them.
+for _name in [name for name in os.environ if name.startswith("CC_EXPLORER_")]:
+    del os.environ[_name]
 
 from cc_explorer.models import HumanEntry, TextContent, TranscriptStats, UserMessageModel
 from cc_explorer.search import SessionInfo
