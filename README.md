@@ -21,7 +21,7 @@ This repository is a custom marketplace, separate from the public Plugins Direct
 
 ## Read your agent history
 
-**cc-explorer ships inside project-mining.** It reads conversation records on the machine running its server and gives the assistant search, original-turn reads, and agent inspection tools. Claude Code and Codex history are searchable together; Claude child-agent inspection also exposes dispatch prompts, results, and tool traces.
+**cc-explorer ships inside project-mining.** It reads conversation records on your computer, and on [your other computers over SSH](INSTALLATION.md#requirements-and-first-use) if you configure them, and gives the assistant search, original-turn reads, and agent inspection tools. Claude Code and Codex history are searchable together; Claude child-agent inspection also exposes dispatch prompts, results, and tool traces.
 
 Try requests such as:
 
