@@ -8,6 +8,7 @@ dependencies = [
     "fastmcp>=3.4.2",
     "cachetools>=7.1",
     "orjson>=3.11",
+    "backports.zstd>=1.0; python_version < '3.14'",
 ]
 
 [dependency-groups]
