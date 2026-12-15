@@ -284,3 +284,20 @@ class TestRepr:
         r = repr(SHORT_A)
         assert "PrefixId" in r
         assert "a9529cc1" in r
+
+
+def test_time_ordered_ids_are_returned_in_full():
+    """Codex session ids made close together share 8 characters, so 8 can't identify one."""
+    first = "01900000-1111-7abc-8def-000000000001"
+    second = "01900000-2222-7abc-8def-000000000002"
+
+    from pydantic import BaseModel
+
+    class Row(BaseModel):
+        session: PrefixId
+
+    assert str(PrefixId(first)) == f"{PrefixId(first)}" == first
+    assert Row(session=second).model_dump(mode="json") == {"session": second}
+    assert PrefixId(first) != PrefixId(second)
+    assert PrefixId(first) == first[:8]  # a short reference saved earlier still matches
+    assert hash(PrefixId(first)) == hash(PrefixId(first[:8]))
