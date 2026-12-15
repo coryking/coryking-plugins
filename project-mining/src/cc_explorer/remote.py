@@ -9,7 +9,7 @@ Everything happens in one middleware, so read tools need no per-tool code:
 * `host="<name>"` runs that call on the named machine and returns its answer.
 * Discovery and search tools (`FAN_OUT_TOOLS`) cover every configured machine
   when `host` is omitted. Local results keep their usual shape; other machines'
-  results follow under `other_hosts`, and `unavailable_hosts` comes first so
+  results follow under `other_hosts`, and `incomplete_hosts` comes first so
   partial coverage cannot pass for complete.
 
 With no hosts configured, nothing is added to schemas or results.
@@ -21,12 +21,15 @@ Configuration (environment):
   shared by every machine. SSH's own configuration supplies users and keys.
 * CC_EXPLORER_HOST_HARNESSES: harnesses to include when searching every machine,
   for setups where one harness's history is already synced. Default: all.
+* CC_EXPLORER_HOST_TIMEOUT: seconds a search of every machine may wait for the
+  others before returning without them. Default: 120.
 * CC_EXPLORER_REMOTE_COMMAND: shell command that starts cc-explorer remotely.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import json
 import os
@@ -36,6 +39,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
 
@@ -54,17 +58,40 @@ FAN_OUT_TOOLS = frozenset(
 )
 
 CONNECT_TIMEOUT = 45.0  # a first start may have to build the remote environment
-CALL_TIMEOUT = 180.0
+CALL_TIMEOUT = 240.0
+FAN_OUT_TIMEOUT = 120.0
 RETRY_AFTER = 60.0  # don't make every search wait on a machine that is asleep
 
-# Newest installed plugin copy, from either harness's cache.
+# Newest installed plugin copy, from either harness's cache. The copy is run from
+# where it is installed but never written to: a harness's home is its own, so the
+# environment is built in the user's cache directory, one per version.
 _DEFAULT_COMMAND = r"""
 PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH
-dir=$(for d in "$HOME"/.claude/plugins/cache/*/project-mining/*/ "$HOME"/.codex/plugins/cache/*/project-mining/*/; do
-  [ -f "$d/pyproject.toml" ] && printf '%s %s\n' "$(basename "$d")" "$d"; done | sort -V | tail -n 1 | cut -d' ' -f2-)
-[ -n "$dir" ] || { echo "cc-explorer is not installed on this machine" >&2; exit 127; }
-exec uv run --project "$dir" cc-explorer
+newest=$(for d in "$HOME"/.codex/plugins/cache/*/project-mining/*/ "$HOME"/.claude/plugins/cache/*/project-mining/*/; do
+  [ -f "$d/pyproject.toml" ] && printf '%s %s\n' "$(basename "$d")" "$d"; done | sort -s -V -k1,1 | tail -n 1)
+[ -n "$newest" ] || { echo "cc-explorer is not installed on this machine" >&2; exit 127; }
+UV_PROJECT_ENVIRONMENT="${XDG_CACHE_HOME:-$HOME/.cache}/cc-explorer/remote-venv-${newest%% *}"
+PYTHONDONTWRITEBYTECODE=1
+export UV_PROJECT_ENVIRONMENT PYTHONDONTWRITEBYTECODE
+exec uv run --frozen --project "${newest#* }" cc-explorer
 """
+
+# Sent as the server version, so each end can tell what the other one can read.
+# Servers without the prefix predate it and cannot read compressed sessions.
+_VERSION_PREFIX = "cc-explorer/"
+SERVER_VERSION = _VERSION_PREFIX + package_version("cc-explorer")
+
+
+def outdated(theirs: str, ours: str = SERVER_VERSION) -> str | None:
+    """Why a machine's answers may be incomplete, if it runs an older release."""
+
+    def release(version: str) -> tuple[int, ...]:
+        parts = version.removeprefix(_VERSION_PREFIX).split(".")
+        return tuple(int(part) for part in parts if part.isdigit())
+
+    if theirs.startswith(_VERSION_PREFIX) and release(theirs) >= release(ours):
+        return None
+    return "runs an older cc-explorer that may miss sessions; update the plugin there"
 
 
 @dataclass(frozen=True)
@@ -96,10 +123,15 @@ def configured_harnesses(env: Mapping[str, str] = os.environ) -> list[str] | Non
     return [Harness(part.strip()).value for part in raw.split(",") if part.strip()] or None
 
 
+def configured_timeout(env: Mapping[str, str] = os.environ) -> float:
+    return float(env.get("CC_EXPLORER_HOST_TIMEOUT") or FAN_OUT_TIMEOUT)
+
+
 def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]:
     command = env.get("CC_EXPLORER_REMOTE_COMMAND") or _DEFAULT_COMMAND
     # The remote answers for itself only, never for its own configured hosts.
-    settings = "unset CC_EXPLORER_HOSTS; "
+    # It also leaves that machine's expired conversion copies to its own sessions.
+    settings = "unset CC_EXPLORER_HOSTS; export CC_EXPLORER_REAP=0; "
     if homes := env.get("CC_EXPLORER_CODEX_HOMES"):
         settings += f"export CC_EXPLORER_CODEX_HOMES={shlex.quote(homes)}; "
     return [
@@ -118,102 +150,157 @@ class HostUnavailable(Exception):
     """The machine could not be reached, or stopped answering."""
 
 
-class RemoteHost:
-    """One machine's cc-explorer, connected on first use and then kept open."""
+class _Connection:
+    """One MCP session with a machine, and the stderr of the process behind it."""
 
-    def __init__(self, spec: HostSpec, connect: Callable[[], Client] | None = None) -> None:
+    def __init__(self, connect: Callable[[Any], Client]) -> None:
+        self._stderr = tempfile.TemporaryFile()
+        self._started_at = 0  # where stderr stops being startup output
+        self._client = connect(self._stderr)
+        self.version = ""
+
+    @property
+    def closed(self) -> bool:
+        return self._stderr.closed
+
+    async def open(self) -> None:
+        await asyncio.wait_for(self._client.__aenter__(), CONNECT_TIMEOUT)
+        self._started_at = os.fstat(self._stderr.fileno()).st_size
+        if (hello := self._client.initialize_result) is not None:
+            self.version = hello.serverInfo.version
+
+    async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
+        return await asyncio.wait_for(
+            self._client.call_tool(tool, arguments, raise_on_error=False), CALL_TIMEOUT
+        )
+
+    def reason(self, exc: BaseException) -> str:
+        """SSH's or the remote command's last words, else the exception."""
+        # pread: the running process shares this file's write position.
+        fd = self._stderr.fileno()
+        size = os.fstat(fd).st_size
+        start = max(self._started_at, size - 4096)
+        text = os.pread(fd, size - start, start).decode(errors="replace")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        return (lines[-1] if lines else str(exc) or type(exc).__name__)[:300]
+
+    async def close(self) -> None:
+        try:
+            await asyncio.wait_for(self._client.close(), 10)
+        except Exception:
+            pass  # already dead; nothing left to release
+        finally:
+            self._stderr.close()
+
+
+class RemoteHost:
+    """One machine's cc-explorer, connected on first use and then kept open.
+
+    Connecting runs in a task this object owns, not in the request that needed
+    it: concurrent calls share one attempt and its outcome, and a cancelled call
+    leaves neither a half-open SSH process nor a wasted start behind.
+    """
+
+    def __init__(
+        self, spec: HostSpec, connect: Callable[[Any], Client] | None = None
+    ) -> None:
         self.name = spec.name
         self._spec = spec
         self._connect = connect or self._ssh_client
-        self._client: Client | None = None
-        self._stderr: Any = None
+        self._opening: asyncio.Task[_Connection] | None = None
+        self._closing: set[asyncio.Task[None]] = set()
         self._failed: tuple[float, str] | None = None
-        self._lock = asyncio.Lock()
 
-    def _ssh_client(self) -> Client:
-        self._stderr = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
+    def _ssh_client(self, stderr: Any) -> Client:
         # The full environment, so SSH can find the caller's agent.
-        transport = StdioTransport(
-            "ssh", ssh_arguments(self._spec.target), env=dict(os.environ), log_file=self._stderr
+        return Client(
+            StdioTransport(
+                "ssh", ssh_arguments(self._spec.target), env=dict(os.environ), log_file=stderr
+            )
         )
-        return Client(transport)
 
-    def _reason(self, exc: BaseException) -> str:
-        """SSH's or the remote command's last words, else the exception."""
-        if self._stderr is not None:
-            self._stderr.seek(0)
-            lines = [line.strip() for line in self._stderr if line.strip()]
-            if lines and not isinstance(exc, TimeoutError):
-                return lines[-1][:300]
-        return str(exc)[:300] or type(exc).__name__
-
-    async def _open(self) -> Client:
-        async with self._lock:
-            if self._client is None:
-                client = self._connect()
-                try:
-                    await asyncio.wait_for(client.__aenter__(), CONNECT_TIMEOUT)
-                except Exception as exc:
-                    reason = self._reason(exc)
-                    await self._discard(client)
-                    raise HostUnavailable(reason) from exc
-                self._client = client
-            return self._client
-
-    async def _discard(self, client: Client) -> None:
-        if self._client is client:
-            self._client = None
+    async def _open(self) -> _Connection:
+        connection = _Connection(self._connect)
         try:
-            await asyncio.wait_for(client.close(), 5)
-        except Exception:
-            pass  # already dead; nothing left to release
-        if self._client is None and self._stderr is not None:
-            self._stderr.close()
-            self._stderr = None
-
-    async def close(self) -> None:
-        if self._client is not None:
-            await self._discard(self._client)
-
-    async def call(
-        self, tool: str, arguments: dict[str, Any], *, skip_if_recently_failed: bool = False
-    ) -> dict[str, Any]:
-        """The tool's structured answer. ToolError is the remote tool's own error."""
-        if skip_if_recently_failed and self._failed:
-            when, reason = self._failed
-            if time.monotonic() - when < RETRY_AFTER:
-                raise HostUnavailable(reason)
-        try:
-            result = await self._call(tool, arguments)
-        except HostUnavailable as exc:
-            self._failed = (time.monotonic(), str(exc))
+            await connection.open()
+        except TimeoutError as exc:
+            await connection.close()
+            raise self._failure(f"did not start within {CONNECT_TIMEOUT:.0f}s") from exc
+        except Exception as exc:
+            reason = connection.reason(exc)
+            await connection.close()
+            raise self._failure(reason) from exc
+        except asyncio.CancelledError:
+            await connection.close()
             raise
         self._failed = None
-        return result
+        return connection
 
-    async def _call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        # A connection held from earlier may have died while the machine slept,
-        # which only shows on use. These calls are reads, so repeat once.
-        attempts = 2 if self._client is not None else 1
-        while True:
-            client = await self._open()
-            attempts -= 1
+    def _failure(self, reason: str) -> HostUnavailable:
+        self._failed = (time.monotonic(), reason)
+        return HostUnavailable(reason)
+
+    async def _connection(self) -> _Connection:
+        opening = self._opening
+        if opening is None or (opening.done() and (opening.cancelled() or opening.exception())):
+            # An empty context: the connection outlives the request opening it.
+            opening = asyncio.create_task(self._open(), context=contextvars.Context())
+            opening.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._opening = opening
+        return await asyncio.shield(opening)
+
+    def _drop(self, connection: _Connection) -> None:
+        """Forget a broken connection, unless another call already replaced it."""
+        opening = self._opening
+        if opening and opening.done() and not opening.cancelled() and not opening.exception():
+            if opening.result() is connection:
+                self._opening = None
+                closing = asyncio.create_task(connection.close(), context=contextvars.Context())
+                self._closing.add(closing)
+                closing.add_done_callback(self._closing.discard)
+
+    async def close(self) -> None:
+        opening, self._opening = self._opening, None
+        if opening is not None:
+            opening.cancel()  # no effect once open
             try:
-                result = await asyncio.wait_for(
-                    client.call_tool(tool, arguments, raise_on_error=False), CALL_TIMEOUT
-                )
+                await (await opening).close()
+            except (asyncio.CancelledError, HostUnavailable):
+                pass
+        if self._closing:
+            await asyncio.wait(self._closing)
+
+    def recent_failure(self) -> str | None:
+        """Why this machine was unreachable moments ago, if it was."""
+        if self._failed and time.monotonic() - self._failed[0] < RETRY_AFTER:
+            return self._failed[1]
+        return None
+
+    async def call(self, tool: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """The tool's structured answer, and why it may be incomplete if it may be.
+
+        ToolError is the remote tool's own error.
+        """
+        while True:
+            # A connection held from earlier may have died while the machine
+            # slept, which only shows on use. These calls are reads, so repeat.
+            reused = self._opening is not None and self._opening.done()
+            connection = await self._connection()
+            try:
+                result = await connection.call(tool, arguments)
                 break
             except TimeoutError as exc:
-                await self._discard(client)
+                self._drop(connection)
                 raise HostUnavailable(f"no answer within {CALL_TIMEOUT:.0f}s") from exc
             except Exception as exc:
-                reason = self._reason(exc)
-                await self._discard(client)
-                if not attempts:
-                    raise HostUnavailable(reason) from exc
+                # A sibling call may have closed this connection's stderr already.
+                reason = str(exc) if connection.closed else connection.reason(exc)
+                self._drop(connection)
+                if not reused:
+                    raise HostUnavailable(f"connection lost: {reason}") from exc
         if result.is_error:
             raise ToolError("\n".join(getattr(b, "text", "") for b in result.content))
-        return result.structured_content or {}
+        return result.structured_content or {}, outdated(connection.version)
 
 
 def _result(structured: dict[str, Any]) -> ToolResult:
@@ -227,10 +314,14 @@ class RemoteHostsMiddleware(Middleware):
     """Adds `host` to read tools and covers every machine from search tools."""
 
     def __init__(
-        self, hosts: Sequence[RemoteHost], fan_out_harnesses: Sequence[str] | None = None
+        self,
+        hosts: Sequence[RemoteHost],
+        fan_out_harnesses: Sequence[str] | None = None,
+        fan_out_timeout: float = FAN_OUT_TIMEOUT,
     ) -> None:
         self.hosts = {host.name: host for host in hosts}
         self.fan_out_harnesses = fan_out_harnesses
+        self.fan_out_timeout = fan_out_timeout
 
     async def close(self) -> None:
         await asyncio.gather(*(host.close() for host in self.hosts.values()))
@@ -267,12 +358,12 @@ class RemoteHostsMiddleware(Middleware):
                 "type": "string",
                 "description": "Machine that answered, when `host` was given.",
             }
+            properties["incomplete_hosts"] = {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Machines this result does not cover, or may not fully cover, with the reason.",
+            }
             if fans_out:
-                properties["unavailable_hosts"] = {
-                    "type": "object",
-                    "additionalProperties": {"type": "string"},
-                    "description": "Machines NOT covered by this result, with the reason. Coverage is incomplete when present.",
-                }
                 properties["other_hosts"] = {
                     "type": "array",
                     "items": {"type": "object"},
@@ -297,10 +388,11 @@ class RemoteHostsMiddleware(Middleware):
             if not await self._reads_only(context):
                 raise ToolError(f"{name} changes files, so it only runs on this machine; drop `host`.")
             try:
-                answer = await self.hosts[requested].call(name, _for_remote(name, arguments))
+                answer, gap = await self.hosts[requested].call(name, _for_remote(name, arguments))
             except HostUnavailable as exc:
                 raise ToolError(f"{requested} is unavailable: {exc}") from exc
-            return _result({"host": requested, **answer})
+            incomplete = {"incomplete_hosts": {requested: gap}} if gap else {}
+            return _result({**incomplete, "host": requested, **answer})
         if requested == LOCAL or not self.hosts or name not in FAN_OUT_TOOLS:
             return await call_next(context)
         return await self._everywhere(context, call_next, name, arguments)
@@ -331,40 +423,60 @@ class RemoteHostsMiddleware(Middleware):
         if remote_arguments is None:
             return await call_next(context)
 
-        hosts = list(self.hosts.values())
-        remote = asyncio.gather(
-            *(h.call(name, remote_arguments, skip_if_recently_failed=True) for h in hosts),
-            return_exceptions=True,
-        )
+        incomplete: dict[str, str] = {}
+        calls: dict[str, asyncio.Task[tuple[dict[str, Any], str | None]]] = {}
+        for host in self.hosts.values():
+            if reason := host.recent_failure():
+                incomplete[host.name] = reason
+            else:
+                calls[host.name] = asyncio.create_task(host.call(name, remote_arguments))
+        deadline = time.monotonic() + self.fan_out_timeout
+
         local_error: ToolError | None = None
         local: ToolResult | None = None
         try:
-            local = await call_next(context)
-        except ToolError as exc:
-            local_error = exc
-        except BaseException:
-            remote.cancel()
-            raise
+            try:
+                local = await call_next(context)
+            except ToolError as exc:
+                local_error = exc
+            if calls:
+                # Another machine may be slow; it must not cost these results.
+                await asyncio.wait(
+                    calls.values(), timeout=max(0.0, deadline - time.monotonic())
+                )
+        finally:
+            finished = {host_name for host_name, call in calls.items() if call.done()}
+            for call in calls.values():
+                call.cancel()  # no effect on finished calls
 
         answers: list[dict[str, Any]] = []
-        unavailable: dict[str, str] = {}
-        for host, outcome in zip(hosts, await remote):
-            if isinstance(outcome, ToolError):
-                answers.append({"host": host.name, "error": str(outcome)})
-            elif isinstance(outcome, BaseException):
-                unavailable[host.name] = str(outcome) or type(outcome).__name__
+        for host_name, call in calls.items():
+            if host_name not in finished:
+                incomplete[host_name] = (
+                    f"no answer within {self.fan_out_timeout:.0f}s; narrow the search, "
+                    f"or repeat it with host={host_name!r}"
+                )
+                continue
+            error = call.exception()
+            if isinstance(error, ToolError):
+                answers.append({"host": host_name, "error": str(error)})
+            elif error is not None:
+                incomplete[host_name] = str(error) or type(error).__name__
             else:
-                answers.append({"host": host.name, **outcome})
+                answer, gap = call.result()
+                answers.append({"host": host_name, **answer})
+                if gap:
+                    incomplete[host_name] = gap
 
         if local_error is not None:
             notes = [str(local_error)]
             if found := [a["host"] for a in answers if "error" not in a]:
                 notes.append(f"Answered on: {', '.join(found)}. Repeat the call with that `host`.")
-            notes += [f"Not checked, {host} is unavailable: {why}" for host, why in unavailable.items()]
+            notes += [f"Incomplete coverage of {host}: {why}" for host, why in incomplete.items()]
             raise ToolError("\n".join(notes)) from local_error
 
         assert local is not None
-        structured: dict[str, Any] = {"unavailable_hosts": unavailable} if unavailable else {}
+        structured: dict[str, Any] = {"incomplete_hosts": incomplete} if incomplete else {}
         structured |= local.structured_content or {}
         if answers:
             structured["other_hosts"] = answers

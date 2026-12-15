@@ -46,7 +46,7 @@ To search history on your other computers as well, install the plugin on each on
 CC_EXPLORER_HOSTS=laptop=my-ssh-alias,workstation
 ```
 
-Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end.
+Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end, and `CC_EXPLORER_HOST_TIMEOUT` (default 120 seconds) limits how long a search waits for other computers.
 
 Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
 
