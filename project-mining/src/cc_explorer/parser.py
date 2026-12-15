@@ -23,6 +23,7 @@ import orjson
 from cachetools import LRUCache
 from pydantic import BaseModel
 
+from .rollouts import RolloutDamaged, open_rollout, stat_rollout
 from .utils import PrefixId
 from .models import (
     AssistantTranscriptEntry,
@@ -230,6 +231,8 @@ class ParserDiagnostics:
 
     malformed: int = 0
     unsupported: int = 0
+    # Compressed transcripts that could only be read in part, or not at all.
+    damaged: set[Path] = field(default_factory=set)
     _paths: set[Path] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -260,6 +263,12 @@ class ParserDiagnostics:
                 "Per-file details: CC_EXPLORER_PARSER_DEBUG=1.",
                 file=sys.stderr,
             )
+        if self.damaged:
+            print(
+                f"[cc-explorer parser] {len(self.damaged)} compressed transcript(s) "
+                "damaged: only the part before the damage was read.",
+                file=sys.stderr,
+            )
 
 
 _diagnostics: ContextVar[ParserDiagnostics | None] = ContextVar(
@@ -287,6 +296,13 @@ def collect_parser_diagnostics() -> Iterator[ParserDiagnostics]:
     finally:
         _diagnostics.reset(token)
         diagnostics.report()
+
+
+def report_damaged(path: Path) -> None:
+    """Count a compressed transcript that stopped decoding before its end."""
+    with collect_parser_diagnostics() as diagnostics:
+        with diagnostics._lock:
+            diagnostics.damaged.add(path)
 
 
 # Parsed pydantic entry graphs occupy ~1.8x the raw file bytes on the heap
@@ -396,8 +412,7 @@ def load_transcript(path: Path) -> list[TranscriptEntry]:
 
 def _load_transcript(path: Path) -> CachedTranscript:
     resolved = path.resolve()
-    stat = resolved.stat()
-    mtime = stat.st_mtime
+    mtime = stat_rollout(resolved).st_mtime
 
     cached = _cache.get(resolved)
     if cached is not None and cached.mtime == mtime:
@@ -406,8 +421,17 @@ def _load_transcript(path: Path) -> CachedTranscript:
     entries: list[TranscriptEntry] = []
     malformed = 0
     unsupported = 0
-    with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    nbytes = 0
+    with open_rollout(resolved) as f:
+        while True:
+            try:
+                line = f.readline()
+            except RolloutDamaged:
+                report_damaged(resolved)
+                break
+            if not line:
+                break
+            nbytes += len(line)
             try:
                 entry = parse_line(line)
             except UnsupportedTranscriptType:
@@ -422,7 +446,7 @@ def _load_transcript(path: Path) -> CachedTranscript:
     cached = CachedTranscript(
         mtime=mtime,
         entries=entries,
-        nbytes=int(stat.st_size * _HEAP_FACTOR),
+        nbytes=int(nbytes * _HEAP_FACTOR),
         malformed=malformed,
         unsupported=unsupported,
     )

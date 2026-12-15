@@ -22,7 +22,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
-from mcp.types import CallToolRequestParams
+from mcp.types import CallToolRequestParams, TextContent
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
@@ -361,15 +361,39 @@ class ParameterRepairMiddleware(Middleware):
 
 
 class ParserDiagnosticsMiddleware(Middleware):
-    """Bound parser stderr to one summary per tool call, including failures."""
+    """Bound parser stderr to one summary per tool call, including failures.
+
+    Damaged compressed transcripts also reach the caller, on any tool: text that
+    could not be decoded must not pass for text that did not match.
+    """
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[CallToolRequestParams],
         call_next: CallNext[CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        with collect_parser_diagnostics():
-            return await call_next(context)
+        with collect_parser_diagnostics() as diagnostics:
+            try:
+                result = await call_next(context)
+            except ToolError as exc:
+                if not diagnostics.damaged:
+                    raise
+                raise ToolError(f"{exc} ({_damage_note(diagnostics.damaged)})") from exc
+            if diagnostics.damaged:
+                if result.structured_content is not None:
+                    result.structured_content["damaged_transcripts"] = len(diagnostics.damaged)
+                result.content.append(
+                    TextContent(type="text", text=_damage_note(diagnostics.damaged))
+                )
+            return result
+
+
+def _damage_note(damaged: set[Path]) -> str:
+    return (
+        f"damaged_transcripts: {len(damaged)} compressed Codex transcript(s) could not "
+        "be fully decoded; anything after the damage is missing from this result, "
+        f"e.g. {min(damaged)}"
+    )
 
 
 mcp.add_middleware(ParserDiagnosticsMiddleware())
@@ -1182,23 +1206,28 @@ def read_turn(
         if not corpus.refs:
             raise ToolError("No conversations found")
         candidates = corpus.candidate_refs([re.escape(turn)])
-        # Codex response items do not carry UUID turn ids.  The provider creates
-        # stable UUIDv5 ids from their item identity, so those ids cannot hit the
-        # raw-byte prefilter; include Codex refs for the typed matcher to resolve.
-        candidate_keys = {(ref.harness, ref.session_id.full) for ref in candidates}
-        candidates.extend(
-            ref
-            for ref in corpus.refs
-            if ref.harness is Harness.codex
-            and (ref.harness, ref.session_id.full) not in candidate_keys
-        )
         sessions = promote_refs(candidates)
-        if not sessions:
-            raise ToolError(f"Turn {turn} not found")
 
     session_info, entries, agent_id = get_turn_context(
         sessions, turn, context, hide=hide_set, session_id=target_session_id
     )
+    if not entries and not session:
+        # Codex response items do not carry UUID turn ids. The provider derives
+        # them from item identity, so the raw-byte prefilter cannot find one and
+        # each Codex session has to be read: newest first, and only when the
+        # prefiltered sessions did not hold the turn.
+        provider = CodexProvider()
+        holding = (
+            ref
+            for ref in corpus.newest_first().refs
+            if ref.harness is Harness.codex and provider.has_turn(ref.paths, turn)
+        )
+        for ref in holding:
+            session_info, entries, agent_id = get_turn_context(
+                promote_refs([ref]), turn, context, hide=hide_set
+            )
+            if entries:
+                break
 
     if not entries:
         raise ToolError(f"Turn {turn} not found")

@@ -28,6 +28,8 @@ from ..models import (
     TranscriptEntry,
     UserMessageModel,
 )
+from ..parser import report_damaged
+from ..rollouts import RolloutDamaged, open_rollout, rollout_id, rollout_names, stat_rollout
 from ..utils import PrefixId
 from .base import Harness, ProviderSession, project_identity as shared_project_identity
 
@@ -52,6 +54,44 @@ class _RolloutMeta:
             spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
         )
         return parent if isinstance(parent, str) else None
+
+    @property
+    def repository_url(self) -> str | None:
+        git = self.payload.get("git")
+        url = git.get("repository_url") if isinstance(git, dict) else None
+        return url if isinstance(url, str) else None
+
+
+def rollout_identity(
+    metas: Iterable[_RolloutMeta],
+) -> Callable[[str], tuple[str, str | None]]:
+    """`project_identity`, also folding deleted Codex worktrees into their repo.
+
+    Codex checks a repo out at `<home>/worktrees/<id>/<repo name>`, a path that
+    does not say where the repo is. Once the worktree is deleted git can't say
+    either, so match its recorded remote and name to a project that has both.
+    """
+    metas = list(metas)
+    resolve = lru_cache(maxsize=None)(shared_project_identity)
+
+    def worktree_name(path: str) -> str | None:
+        _, marker, rest = path.partition("/.codex/worktrees/")
+        parts = rest.split("/")
+        return parts[1] if marker and len(parts) > 1 else None
+
+    repos: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for meta in metas:
+        project = resolve(meta.cwd)[0]
+        if meta.repository_url and worktree_name(project) is None:
+            repos[meta.repository_url, Path(project).name].add(project)
+    folded: dict[str, tuple[str, str | None]] = {}
+    for meta in metas:
+        name = worktree_name(resolve(meta.cwd)[0])
+        if name and meta.repository_url:
+            candidates = repos.get((meta.repository_url, name), set())
+            if len(candidates) == 1:
+                folded[meta.cwd] = (next(iter(candidates)), name)
+    return lambda cwd: folded.get(cwd) or resolve(cwd)
 
 
 def excluded_threads(
@@ -101,13 +141,13 @@ class CodexProvider:
         for home in (self.home, *self.extra_homes):
             for root_name in ("sessions", "archived_sessions"):
                 root = home / root_name
-                if root.is_dir():
-                    yield from root.rglob("*.jsonl")
+                for directory, _, names in os.walk(root):
+                    yield from (Path(directory) / name for name in rollout_names(names))
 
     @staticmethod
     def _read_meta(path: Path) -> _RolloutMeta | None:
         try:
-            with path.open("rb") as stream:
+            with open_rollout(path) as stream:
                 line = stream.readline()
             data = orjson.loads(line)
             if not isinstance(data, dict) or data.get("type") != "session_meta":
@@ -125,7 +165,7 @@ class CodexProvider:
             return _RolloutMeta(
                 # Rollout id is the filename UUID. SessionMeta.id is the stable
                 # logical thread id and can survive a revert to a new rollout.
-                rollout_id=path.stem[-36:],
+                rollout_id=rollout_id(path),
                 thread_id=thread_id,
                 path=path,
                 cwd=str(Path(cwd).expanduser().resolve()),
@@ -134,6 +174,9 @@ class CodexProvider:
                 history_start_ordinal=payload.get("subagent_history_start_ordinal"),
                 payload=payload,
             )
+        except RolloutDamaged:
+            report_damaged(path)
+            return None
         except (OSError, orjson.JSONDecodeError, AttributeError, TypeError):
             return None
 
@@ -144,7 +187,7 @@ class CodexProvider:
             else None
         )
         metas = [meta for path in self._rollout_paths() if (meta := self._read_meta(path))]
-        identity = lru_cache(maxsize=None)(shared_project_identity)
+        identity = rollout_identity(metas)
         excluded = excluded_threads(metas, identity)
         metas = [meta for meta in metas if meta.thread_id not in excluded]
         by_id = {meta.rollout_id: meta for meta in metas}
@@ -163,11 +206,15 @@ class CodexProvider:
         # A revert can write a newer rollout for the same stable thread id.
         # Present one logical session, selecting its newest physical head while
         # retaining every rollout in `by_id` for history-base traversal.
-        heads: dict[str, _RolloutMeta] = {}
+        heads: dict[str, tuple[float, _RolloutMeta]] = {}
         for meta in metas:
+            try:
+                mtime = stat_rollout(meta.path).st_mtime
+            except OSError:
+                continue  # deleted since its metadata was read
             prior = heads.get(meta.thread_id)
-            if prior is None or meta.path.stat().st_mtime > prior.path.stat().st_mtime:
-                heads[meta.thread_id] = meta
+            if prior is None or mtime > prior[0]:
+                heads[meta.thread_id] = (mtime, meta)
 
         refs = [
             ProviderSession(
@@ -177,7 +224,7 @@ class CodexProvider:
                 worktree=identity(meta.cwd)[1],
                 harness=self.harness,
             )
-            for meta in heads.values()
+            for _, meta in heads.values()
             if wanted is None or identity(meta.cwd)[0] in wanted
         ]
         return refs
@@ -226,22 +273,34 @@ class CodexProvider:
             or data.get("ordinal", 0) >= start_ordinal
         )
 
+    @staticmethod
+    def _lines(path: Path, byte_limit: int | None) -> Iterator[tuple[int, bytes]]:
+        """(byte offset, line) pairs up to the limit, or to where a file is damaged."""
+        offset = 0
+        with open_rollout(path) as stream:
+            while byte_limit is None or offset < byte_limit:
+                try:
+                    line = stream.readline()
+                except RolloutDamaged:
+                    report_damaged(path)
+                    return
+                if not line:
+                    return
+                yield offset, line
+                offset += len(line)
+
     @classmethod
     def _records(
         cls, path: Path, byte_limit: int | None, start_ordinal: int | None
     ) -> Iterator[dict[str, Any]]:
         """Parsed records of one rollout within its planned byte/ordinal window."""
-        with path.open("rb") as stream:
-            while byte_limit is None or stream.tell() < byte_limit:
-                line = stream.readline()
-                if not line:
-                    break
-                try:
-                    data = orjson.loads(line)
-                except orjson.JSONDecodeError:
-                    continue
-                if cls._in_window(data, start_ordinal):
-                    yield data
+        for _, line in cls._lines(path, byte_limit):
+            try:
+                data = orjson.loads(line)
+            except orjson.JSONDecodeError:
+                continue
+            if cls._in_window(data, start_ordinal):
+                yield data
 
     def _first_turn_context(
         self, path: Path, byte_limit: int | None, start_ordinal: int | None
@@ -251,20 +310,15 @@ class CodexProvider:
         User messages before it are harness scaffolding (see `_iter_file`).
         A raw-byte probe, so only candidate lines are decoded.
         """
-        with path.open("rb") as probe:
-            while byte_limit is None or probe.tell() < byte_limit:
-                offset = probe.tell()
-                line = probe.readline()
-                if not line:
-                    break
-                if b'"type":"turn_context"' not in line and b'"type": "turn_context"' not in line:
-                    continue
-                try:
-                    data = orjson.loads(line)
-                except orjson.JSONDecodeError:
-                    continue
-                if self._in_window(data, start_ordinal) and data.get("type") == "turn_context":
-                    return offset
+        for offset, line in self._lines(path, byte_limit):
+            if b'"type":"turn_context"' not in line and b'"type": "turn_context"' not in line:
+                continue
+            try:
+                data = orjson.loads(line)
+            except orjson.JSONDecodeError:
+                continue
+            if self._in_window(data, start_ordinal) and data.get("type") == "turn_context":
+                return offset
         return None
 
     def session_records(self, paths: Sequence[Path]) -> list[dict[str, Any]]:
@@ -300,14 +354,21 @@ class CodexProvider:
             if not wanted:
                 continue
             gate = self._first_turn_context(path, limit, start)
-            with path.open("rb") as stream:
+            with open_rollout(path) as stream:
                 for offset in wanted:
-                    stream.seek(offset)
                     try:
-                        data = orjson.loads(stream.readline())
+                        stream.seek(offset)
+                        line = stream.readline()
+                    except RolloutDamaged:
+                        report_damaged(path)
+                        break
+                    if b'"response_item"' not in line:
+                        continue  # no other record type becomes an entry
+                    try:
+                        data = orjson.loads(line)
                     except orjson.JSONDecodeError:
                         continue
-                    if not self._in_window(data, start) or data.get("type") == "turn_context":
+                    if not self._in_window(data, start):
                         continue
                     entry = self._normalize(
                         data, thread_id, cwd, allow_user=gate is None or gate < offset
@@ -315,6 +376,18 @@ class CodexProvider:
                     if entry is not None:
                         entries.append(entry)
         return entries
+
+    def has_turn(self, paths: Sequence[Path], turn: str) -> bool:
+        """Whether a session can hold a turn id, without building its entries.
+
+        Turn ids are derived (`_uuid`), so no text search can find one.
+        """
+        thread_id, _, plan = self._plan(paths)
+        return any(
+            data.get("type") == "response_item" and self._uuid(thread_id, data) == turn
+            for path, limit, start in plan
+            for data in self._records(path, limit, start)
+        )
 
     def first_timestamp(self, paths: Sequence[Path]) -> datetime | None:
         thread_id, cwd, plan = self._plan(paths)

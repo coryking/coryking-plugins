@@ -194,14 +194,14 @@ def test_py_scanner_raises_scanner_error_on_permission_denied(tmp_path, monkeypa
     a = tmp_path / "a.jsonl"
     a.write_text(json.dumps(_entry("alpha content")) + "\n")
 
-    real_open = open
+    real_open = Path.open
 
     def boom_open(path, *a_, **kw):
         if str(path) == str(a):
             raise PermissionError("simulated permission denied")
         return real_open(path, *a_, **kw)
 
-    monkeypatch.setattr("builtins.open", boom_open)
+    monkeypatch.setattr(Path, "open", boom_open)
 
     with pytest.raises(ScannerError):
         PyScanner().files_with_match(["alpha"], [a])

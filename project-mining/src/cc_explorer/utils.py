@@ -48,7 +48,9 @@ class PrefixId(str):
     """UUID value object with prefix matching and short display.
 
     str subclass — drop-in wherever str is used. Stores the full value
-    internally but displays/serializes as the first 8 characters.
+    internally but displays/serializes as the first 8 characters, or in full
+    for a time-ordered (version 7) UUID: those begin with the creation time, so
+    Codex sessions started within about a minute share their first 8.
 
     Equality: if either side is shorter than a full UUID (36 chars),
     does prefix matching via startswith. Both full → exact match.
@@ -69,8 +71,10 @@ class PrefixId(str):
 
     @property
     def short(self) -> str:
-        """First 8 chars for display."""
+        """The value for display: 8 chars when those can identify it."""
         val = self.full
+        if len(val) == 36 and val[14] == "7":
+            return val
         return val[:8] if val else "--------"
 
     @property
@@ -113,7 +117,7 @@ class PrefixId(str):
         return core_schema.no_info_plain_validator_function(
             cls._pydantic_validate,
             serialization=core_schema.plain_serializer_function_ser_schema(
-                lambda v: v.short if isinstance(v, PrefixId) else str(v)[:8],
+                lambda v: (v if isinstance(v, PrefixId) else cls(str(v))).short,
                 info_arg=False,
             ),
         )
