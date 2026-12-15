@@ -58,6 +58,7 @@ from .param_repair import argument_error_message, repair_arguments
 from .parser import collect_parser_diagnostics, load_conversations, load_transcript
 from .providers import Harness
 from .providers.codex import CodexProvider
+from .remote import RemoteHost, RemoteHostsMiddleware, configured_harnesses, configured_hosts
 from .resolve import (
     resolve_artifacts,
     resolve_unique_ref,
@@ -121,6 +122,8 @@ when context matters. Empty discovery results are successful results. Agent-fore
 tools inspect Claude children; Codex children are separate sessions. Usage reports
 measure observed tokens, not money. Conversion tools create or mutate marked copies
 only; they never modify original sessions. Resume support depends on the harness.
+Where tools take `host`, searches cover every machine: check unavailable_hosts, and
+pass a result's host to follow-up reads.
 """
 
 # =============================================================================
@@ -265,6 +268,7 @@ async def _conversion_reaper_lifespan(server: "FastMCP"):
     try:
         yield {}
     finally:
+        await _remote_hosts.close()
         await asyncio.to_thread(_run_reaper, "shutdown")
 
 
@@ -362,6 +366,11 @@ class ParserDiagnosticsMiddleware(Middleware):
 
 mcp.add_middleware(ParserDiagnosticsMiddleware())
 mcp.add_middleware(ParameterRepairMiddleware())
+# Innermost, so arguments are already repaired when another machine gets them.
+_remote_hosts = RemoteHostsMiddleware(
+    [RemoteHost(spec) for spec in configured_hosts()], configured_harnesses()
+)
+mcp.add_middleware(_remote_hosts)
 
 _TOOL_ANNOTATIONS = {"readOnlyHint": True, "openWorldHint": False}
 
