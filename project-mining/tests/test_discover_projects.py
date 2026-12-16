@@ -134,6 +134,13 @@ def test_resolve_projects_empty_calls_discover():
         assert resolve_projects([]) == ["/x", "/y"]
 
 
+def _known(*paths):
+    return patch(
+        "cc_explorer.corpus.discover_projects",
+        return_value=[ProjectInfo(path=path, name=Path(path).name) for path in paths],
+    )
+
+
 def test_historical_name_uses_corpus_path_without_live_directory(tmp_path):
     historical = tmp_path / "old-location" / "renamed-project"
     projects_dir = tmp_path / "transcripts"
@@ -150,32 +157,61 @@ def test_corpus_identity_precedes_unrelated_existing_local_directory(tmp_path, m
     local = tmp_path / "projects" / "example"
     local.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    known = [ProjectInfo(path="/historic/example", name="example")]
+    with _known("/historic/example"):
+        assert resolve_projects(["example"]) == ["/historic/example"]
 
-    assert resolve_project("example", known_projects=known) == "/historic/example"
+
+def test_a_name_covers_every_project_that_has_it():
+    with _known("/second/example", "/other/thing", "/first/example"):
+        assert resolve_projects(["example", "thing"]) == [
+            "/first/example", "/second/example", "/other/thing",
+        ]
 
 
-def test_duplicate_historical_names_require_explicit_path():
-    known = [
-        ProjectInfo(path="/first/example", name="example"),
-        ProjectInfo(path="/second/example", name="example"),
-    ]
-    with pytest.raises(ValueError, match="Ambiguous project name.*explicit path") as error:
-        resolve_project("example", known_projects=known)
+def test_writing_into_a_project_needs_a_name_only_one_project_has():
+    with _known("/first/example", "/second/example"):
+        with pytest.raises(ValueError, match="Ambiguous project name.*explicit path") as error:
+            resolve_project("example")
+        assert resolve_project("/first/example") == "/first/example"
     assert "/first/example" in str(error.value)
     assert "/second/example" in str(error.value)
-    assert resolve_project("/first/example", known_projects=known) == "/first/example"
 
 
 def test_unknown_name_has_absolute_conventional_path_even_when_deleted(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    assert resolve_project("unknown", known_projects=[]) == str(tmp_path / "projects/unknown")
+    with _known():
+        assert resolve_projects(["unknown"]) == [str(tmp_path / "projects/unknown")]
 
 
 def test_multiple_names_discover_once_and_keep_explicit_relative_paths():
-    known = [ProjectInfo(path="/historical/example", name="example")]
-    with patch("cc_explorer.corpus.discover_projects", return_value=known) as discover:
+    with _known("/historical/example") as discover:
         assert resolve_projects(["example", "./another", ".", "..", "example"]) == [
             "/historical/example", "./another", ".", "..",
         ]
     discover.assert_called_once_with()
+
+
+def test_a_search_by_name_finds_a_synced_worktree_whose_directory_is_not_here(tmp_path):
+    """History synced from another machine can carry that machine's worktree path.
+
+    Git folds it into the repository there and cannot here, so the name fits two
+    projects. The search covers both, whichever harness it was limited to.
+    """
+    from cc_explorer.mcp_server import search_projects
+
+    projects_dir = tmp_path / "transcripts"
+    for encoded, cwd, session in (
+        ("repo", "/home/me/projects/example", "aaaaaaaa-1111-4222-8333-444444444444"),
+        ("worktree", "/home/me/elsewhere/example", "bbbbbbbb-1111-4222-8333-444444444444"),
+    ):
+        _write_jsonl(projects_dir / encoded / f"{session}.jsonl", [{
+            "type": "user", "uuid": session, "sessionId": session, "cwd": cwd,
+            "timestamp": "2026-03-15T10:30:00Z",
+            "message": {"role": "user", "content": "a needle"},
+        }])
+    p = _patch_paths(projects_dir, {})
+    with p[0], p[1], p[2], patch("cc_explorer.corpus.CodexProvider.discover_sessions", return_value=[]):
+        assert resolve_projects(["example"]) == [
+            "/home/me/elsewhere/example", "/home/me/projects/example",
+        ]
+        assert search_projects(["needle"], projects=["example"], harnesses=["codex"]).total_hits == 0

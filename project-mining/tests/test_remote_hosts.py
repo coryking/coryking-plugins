@@ -197,7 +197,7 @@ def test_a_slow_machine_does_not_cost_the_local_results():
     assert result.structured_content["total_hits"] == 4
     reason = result.structured_content["incomplete_hosts"]["slow"]
     assert "no answer within" in reason
-    assert "host='slow'" in reason and "full paths" in reason
+    assert "host='slow'" in reason and "`projects`" in reason
 
 
 def test_waiters_share_one_failed_connection_attempt():

@@ -61,37 +61,41 @@ MIN_ID_LEN = 6
 # =============================================================================
 
 
-def resolve_project(
-    project: Optional[str] = None,
-    *,
-    known_projects: Sequence[ProjectInfo] | None = None,
-) -> str:
-    """Resolve project path: explicit value or CWD.
+def resolve_projects(projects: Optional[Sequence[str]] = None) -> list[str]:
+    """The project paths a selector covers: what reading tools look in.
 
-    Accepts:
-    - None → CWD
-    - Full/relative path → resolved as-is
-    - Bare name → the unique corpus project with that name, including deleted
-      or renamed directories. Ambiguous names require an explicit path.
-    - A name unknown to the corpus → ~/projects/<name>, without requiring that
-      directory to exist. Transcript identity outlives the working directory.
+    Empty / None ⇒ every project on disk, flattened across git worktrees by
+    `discover_projects`. Otherwise each entry is a path, taken as-is, or a name,
+    which covers EVERY project in the corpus with that name: a clone, a deleted
+    worktree, or a directory that only exists on the machine the history came
+    from. A name unknown to the corpus means ~/projects/<name>, without
+    requiring that directory to exist; transcripts outlive working directories.
+    De-duplicates while preserving order.
     """
-    if not project:
-        return str(Path.cwd())
+    if not projects:
+        return [p.path for p in discover_projects()]
 
-    if _is_project_name(project):
-        discovered = discover_projects() if known_projects is None else known_projects
-        matches = sorted({p.path for p in discovered if p.name == project})
-        if len(matches) > 1:
-            raise ValueError(
-                f"Ambiguous project name {project!r}; use an explicit path: "
-                + ", ".join(matches)
+    known = discover_projects() if any(_is_project_name(p) for p in projects) else []
+    resolved: dict[str, None] = {}
+    for project in projects:
+        if _is_project_name(project):
+            named = sorted({p.path for p in known if p.name == project})
+            resolved.update(
+                dict.fromkeys(named or [str(Path.home() / "projects" / project)])
             )
-        if matches:
-            return matches[0]
-        return str(Path.home() / "projects" / project)
+        else:
+            resolved[project] = None
+    return list(resolved)
 
-    return project
+
+def resolve_project(project: str) -> str:
+    """The one project a selector names, for tools that write into it."""
+    matches = resolve_projects([project])
+    if len(matches) > 1:
+        raise ValueError(
+            f"Ambiguous project name {project!r}; use an explicit path: " + ", ".join(matches)
+        )
+    return matches[0]
 
 
 def _is_project_name(project: str) -> bool:
@@ -100,28 +104,6 @@ def _is_project_name(project: str) -> bool:
         and "/" not in project
         and "\\" not in project
     )
-
-
-def resolve_projects(projects: Optional[list[str]] = None) -> list[str]:
-    """Resolve a projects selector to concrete project paths.
-
-    Empty / None ⇒ every project on disk (cross-project search), discovered and
-    flattened across git worktrees by `discover_projects`. A non-empty list ⇒
-    those projects, each run through `resolve_project` (bare name → corpus
-    identity, path as-is). De-duplicates while preserving order.
-    """
-    if not projects:
-        return [p.path for p in discover_projects()]
-
-    seen: set[str] = set()
-    resolved: list[str] = []
-    known = discover_projects() if any(_is_project_name(p) for p in projects) else []
-    for p in projects:
-        path = resolve_project(p, known_projects=known)
-        if path not in seen:
-            seen.add(path)
-            resolved.append(path)
-    return resolved
 
 
 # =============================================================================

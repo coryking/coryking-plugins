@@ -7,7 +7,7 @@ from datetime import datetime
 import socket
 from typing import Any
 
-from .corpus import MIN_ID_LEN, resolve_project
+from .corpus import MIN_ID_LEN, resolve_projects
 from .providers import providers_for
 from .providers.base import ProviderSession, project_identity
 from .usage_models import (
@@ -103,7 +103,8 @@ class Accounting:
                 self.refs[f"{ref.harness.value}:{ref.session_id.full}"] = ref
         self.discovered_sessions = len(self.refs)
         self.discovered_keys = set(self.refs)
-        project_scope = list(dict.fromkeys(project_identity(resolve_project(p))[0] for p in projects or []))
+        scope = resolve_projects(projects) if projects else []
+        project_scope = list(dict.fromkeys(project_identity(path)[0] for path in scope))
         resolvable = {k: r for k, r in self.refs.items() if not project_scope or r.project_path in project_scope}
         selected = {_resolve(s, resolvable): "explicit" for s in sessions or []}
         if not sessions:
