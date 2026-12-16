@@ -64,9 +64,8 @@ FAN_OUT_TIMEOUT = 600.0  # common words across all history take minutes
 CALL_TIMEOUT = 630.0  # past the fan-out limit, so that one reports first
 NARROW_ADVICE = (
     "Narrow it first: pass `projects`, use rarer words and fewer patterns, "
-    "and run one search at a time. `after` and `before` also help, but `after` skips "
-    "sessions that started earlier, even if they are still active. If it still fails, "
-    "say which machine was not covered."
+    "give dates, and run one search at a time. If it still fails, say which machine was "
+    "not covered."
 )
 RETRY_AFTER = 60.0  # don't make every search wait on a machine that is asleep
 

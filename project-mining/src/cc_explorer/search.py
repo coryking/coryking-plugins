@@ -184,6 +184,7 @@ class SessionInfo:
     title: str  # auto-generated from first human message
     first_timestamp: Optional[datetime]
     message_count: int
+    last_timestamp: Optional[datetime] = None
     stats: TranscriptStats = field(default_factory=TranscriptStats)
     worktree: Optional[str] = None
     # The project this session was loaded under (the path passed to load_sessions,
@@ -307,6 +308,10 @@ class SessionInfo:
             title=session_title(entries),
             first_timestamp=first_ts,
             message_count=message_count,
+            last_timestamp=next(
+                (e.timestamp for e in reversed(entries) if isinstance(e, BaseTranscriptEntry)),
+                None,
+            ),
             stats=TranscriptStats.from_entries(entries),
             worktree=ref.worktree,
             user_turns=user_turns,
@@ -360,16 +365,18 @@ class SessionHead:
 
 @dataclass
 class TriageResult:
-    """Match count for a single session.
+    """Match count for a single session, and its most recent match.
 
-    `agent_id` records where the first match was found: None for the main
-    transcript, or the subagent id when the first hit was inside a subagent body
-    (the count itself sums across the session's whole corpus).
+    The example is the NEWEST match, dated by its own message: a search limited
+    by date covers whole sessions, so the reader needs to see whether a hit is
+    recent. `agent_id` is the subagent body that match was in, or None for the
+    main transcript. The count sums across the session's whole corpus.
     """
 
     session: SessionInfo | SessionHead
     count: int
-    first_match_example: str = ""  # example excerpt from first matching entry
+    example: str = ""
+    example_at: Optional[datetime] = None
     agent_id: Optional[PrefixId] = None
 
 
@@ -669,36 +676,53 @@ def triage(
     for session in sessions:
         if session.is_conversion_artifact:
             continue
-        count = 0
-        first_example = ""
-        first_agent_id: Optional[PrefixId] = None
+        hits = _Hits()
         for source in session_sources(session):
-            entries = load_source_transcript(source)
-            for entry in entries:
-                if not _is_searchable(entry, search_types):
-                    continue
-                if _entry_matches(entry, compiled, hide, errors_only):
-                    count += 1
-                    if not first_example:
-                        first_example = _match_example(
-                            entry.display(truncate=0, hide=hide), compiled, width=example_width
-                        )
-                        first_agent_id = source.agent_id
-        if count > 0:
-            results.append(
-                TriageResult(
-                    session=session,
-                    count=count,
-                    first_match_example=first_example,
-                    agent_id=first_agent_id,
-                )
-            )
+            for entry in load_source_transcript(source):
+                if _is_searchable(entry, search_types) and _entry_matches(
+                    entry, compiled, hide, errors_only
+                ):
+                    hits.add(entry, source.agent_id)
+        if hits.count:
+            results.append(hits.result(session, compiled, hide, example_width))
 
     results.sort(key=lambda r: r.count, reverse=True)
     return results
 
 
-_Accum = dict[int, dict[int, tuple[int, str, Optional[PrefixId]]]]
+@dataclass
+class _Hits:
+    """One pattern's matches in one session, holding only the newest."""
+
+    count: int = 0
+    newest: Optional[SearchableEntry] = None
+    agent_id: Optional[PrefixId] = None
+
+    def add(self, entry: SearchableEntry, agent_id: Optional[PrefixId]) -> None:
+        self.count += 1
+        if self.newest is None or entry.timestamp >= self.newest.timestamp:
+            self.newest, self.agent_id = entry, agent_id
+
+    def result(
+        self,
+        session: SessionInfo | SessionHead,
+        regex: re.Pattern,
+        hide: frozenset[str],
+        example_width: int,
+    ) -> TriageResult:
+        assert self.newest is not None
+        return TriageResult(
+            session=session,
+            count=self.count,
+            example=_match_example(
+                self.newest.display(truncate=0, hide=hide), regex, width=example_width
+            ),
+            example_at=self.newest.timestamp,
+            agent_id=self.agent_id,
+        )
+
+
+_Accum = dict[int, dict[int, _Hits]]  # pattern -> session -> its matches
 
 
 def _tally(
@@ -710,7 +734,6 @@ def _tally(
     search_types: tuple[type, ...],
     hide: frozenset[str],
     errors_only: bool,
-    example_width: int,
 ) -> None:
     """Count every pattern hit in `entries` into accum[pattern][session]."""
     for entry in entries:
@@ -718,30 +741,21 @@ def _tally(
             continue
         for pi, (_, regex) in enumerate(compiled):
             if _entry_matches(entry, regex, hide, errors_only):
-                count, example, first_agent = accum[pi].get(si, (0, "", None))
-                if not example:
-                    example = _match_example(
-                        entry.display(truncate=0, hide=hide), regex, width=example_width
-                    )
-                    first_agent = agent_id
-                accum[pi][si] = (count + 1, example, first_agent)
+                accum[pi].setdefault(si, _Hits()).add(entry, agent_id)
 
 
 def _triage_results(
     accum: _Accum,
     compiled: list[tuple[str, re.Pattern]],
     sessions: list[SessionInfo] | list[SessionHead],
+    hide: frozenset[str],
+    example_width: int,
 ) -> PatternTriageResults:
     results: PatternTriageResults = []
-    for pi, (pat, _) in enumerate(compiled):
+    for pi, (pat, regex) in enumerate(compiled):
         session_results = [
-            TriageResult(
-                session=sessions[si],
-                count=count,
-                first_match_example=example,
-                agent_id=agent_id,
-            )
-            for si, (count, example, agent_id) in accum[pi].items()
+            hits.result(sessions[si], regex, hide, example_width)
+            for si, hits in accum[pi].items()
         ]
         session_results.sort(key=lambda r: r.count, reverse=True)
         results.append((pat, session_results))
@@ -773,10 +787,10 @@ def triage_multi(
         for source in session_sources(session):
             _tally(
                 accum, si, load_source_transcript(source), source.agent_id,
-                compiled, search_types, hide, errors_only, example_width,
+                compiled, search_types, hide, errors_only,
             )
 
-    return _triage_results(accum, compiled, sessions)
+    return _triage_results(accum, compiled, sessions, hide, example_width)
 
 
 def triage_lines(
@@ -810,10 +824,10 @@ def triage_lines(
             entries = provider_for(source.harness).load_entries_at(files, line_hits)
             _tally(
                 accum, si, entries, source.agent_id,
-                compiled, search_types, hide, errors_only, example_width,
+                compiled, search_types, hide, errors_only,
             )
 
-    return _triage_results(accum, compiled, sessions)
+    return _triage_results(accum, compiled, sessions, hide, example_width)
 
 
 def search_multi(

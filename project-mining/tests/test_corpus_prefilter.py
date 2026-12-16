@@ -473,3 +473,15 @@ def test_written_since_drops_files_untouched_since_cutoff(tmp_path):
         for p in (stale, fresh, missing)
     ]
     assert [r.path for r in Corpus(refs).written_since(cutoff).refs] == [fresh]
+
+
+def test_written_since_keeps_a_session_whose_subagent_is_still_writing(tmp_path):
+    cutoff = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    ref = _write_session(tmp_path / "enc", SID_A, [_entry("parent")])
+    agent = _write_agent(ref, AGENT_ID, [_entry("child")])
+    old, new = cutoff.timestamp() - 60, cutoff.timestamp() + 60
+    os.utime(ref.path, (old, old))
+    os.utime(agent, (old, old))
+    assert Corpus([ref]).written_since(cutoff).refs == []
+    os.utime(agent, (new, new))
+    assert Corpus([ref]).written_since(cutoff).refs == [ref]

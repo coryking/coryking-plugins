@@ -131,7 +131,7 @@ class TestToolContentInExamples:
             )
             _, hits = results[0]
             assert len(hits) == 1
-            assert pattern in hits[0].first_match_example
+            assert pattern in hits[0].example
 
     def test_triage_single_also_surfaces_tool_match(self):
         """The same behavior on single-pattern triage()."""
@@ -145,7 +145,7 @@ class TestToolContentInExamples:
                 base_types=(AssistantTranscriptEntry,),
             )
             assert len(hits) == 1
-            assert "comment_count" in hits[0].first_match_example
+            assert "comment_count" in hits[0].example
 
     def test_hiding_inputs_suppresses_tool_match(self):
         """With hide={'inputs'}, matches only in tool inputs should not surface."""

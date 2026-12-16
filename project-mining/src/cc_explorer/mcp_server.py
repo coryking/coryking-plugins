@@ -557,19 +557,16 @@ def _as_utc(dt: datetime) -> datetime:
 _Session = TypeVar("_Session", SessionInfo, SessionHead)
 
 
-def _filter_by_date(
-    sessions: list[_Session],
-    after: datetime | None,
-    before: datetime | None,
-) -> list[_Session]:
-    """Filter sessions by date range. Naive datetimes treated as UTC."""
-    if after:
-        after = _as_utc(after)
-        sessions = [s for s in sessions if s.first_timestamp and s.first_timestamp >= after]
-    if before:
-        before = _as_utc(before)
-        sessions = [s for s in sessions if s.first_timestamp and s.first_timestamp <= before]
-    return sessions
+def _started_by(sessions: list[_Session], before: datetime | None) -> list[_Session]:
+    """Sessions that can hold something from before `before`: they had started.
+
+    The counterpart of `Corpus.written_since`. Modification time cannot answer
+    this one, because an old session may have been written to since.
+    """
+    if before is None:
+        return sessions
+    before = _as_utc(before)
+    return [s for s in sessions if s.first_timestamp and s.first_timestamp <= before]
 
 
 def _current_session_id() -> str | None:
@@ -807,11 +804,11 @@ def list_project_sessions(
     ] = 0,
     after: Annotated[
         datetime | None,
-        Field(description="Only sessions after this datetime."),
+        Field(description="Only sessions still active at or after this datetime, whenever they started."),
     ] = None,
     before: Annotated[
         datetime | None,
-        Field(description="Only sessions before this datetime."),
+        Field(description="Only sessions that had started by this datetime."),
     ] = None,
 ) -> SessionListResponse:
     """List sessions and statistics. Defaults to the current project; empty filters return an empty list. agents counts direct dispatches; agents_present includes discovered workflow children. Browsing token estimates are not usage accounting."""
@@ -820,7 +817,7 @@ def list_project_sessions(
     sessions = [s for s in sessions if s.message_count >= min_messages]
     sessions = [s for s in sessions if s.stats.tool_use_count >= min_tools]
     sessions = [s for s in sessions if s.agents_present >= min_agents]
-    sessions = _filter_by_date(sessions, after, before)
+    sessions = _started_by(sessions, before)
 
     return SessionListResponse.from_sessions(sessions, current_session=_current_session_id())
 
@@ -843,11 +840,11 @@ def search_projects(
     ] = ConversationRole.all,
     after: Annotated[
         datetime | None,
-        Field(description="Only search sessions after this datetime."),
+        Field(description="Narrow to sessions still active at or after this datetime, whenever they started. Each is searched whole, so check an example's date before calling it new."),
     ] = None,
     before: Annotated[
         datetime | None,
-        Field(description="Only search sessions before this datetime."),
+        Field(description="Narrow to sessions that had started by this datetime. Each is searched whole."),
     ] = None,
     excerpt_width: Annotated[
         int,
@@ -899,7 +896,7 @@ def search_projects(
             return empty_result()
         heads = [SessionHead.load(ref) for ref, _ in line_hits]
         sort_sessions_newest_first(heads)
-        heads = _filter_by_date(heads, after, before)
+        heads = _started_by(heads, before)
         heads, excluded = _exclude_current_session(heads, include_current_session)
         if not heads and excluded:
             return empty_result(excluded)
@@ -920,7 +917,7 @@ def search_projects(
             return empty_result()
         sessions = promote_refs(candidates)
         sort_sessions_newest_first(sessions)
-        sessions = _filter_by_date(sessions, after, before)
+        sessions = _started_by(sessions, before)
         sessions, excluded = _exclude_current_session(sessions, include_current_session)
         if not sessions and excluded:
             return empty_result(excluded)

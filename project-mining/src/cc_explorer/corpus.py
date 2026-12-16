@@ -384,19 +384,25 @@ class Corpus:
         return cls(refs)
 
     def written_since(self, after: datetime) -> "Corpus":
-        """Refs whose session transcript was written at or after `after`.
+        """Refs still being written at or after `after`, subagents included.
 
-        Pure stat() pruning ahead of any read: transcripts are append-only, so
-        a session's first timestamp can never postdate its file's mtime — a
-        file last written before `after` cannot hold a session that started
-        after it. Every subset `_filter_by_date(after=...)` would keep survives
-        (a compaction rewrite bumps mtime, so pruning errs toward keeping).
+        This is all that `after` means to a search: a session last written
+        before it cannot hold anything newer, and one that can is searched
+        whole. No file is opened. Syncing preserves modification times, and a
+        rewrite only moves them later, so this errs toward keeping.
         """
         lo_ts = after.timestamp()
 
         def written(ref: SessionRef) -> bool:
+            # The session's own transcript is nearly always its newest file, so
+            # its subagents are only listed when it is too old.
+            return any(map(recent, ref.paths or (ref.path,))) or any(
+                map(recent, ref.transcript_files())
+            )
+
+        def recent(path: Path) -> bool:
             try:
-                return max(stat_rollout(p).st_mtime for p in ref.paths or (ref.path,)) >= lo_ts
+                return stat_rollout(path).st_mtime >= lo_ts
             except OSError:
                 return False
 
