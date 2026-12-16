@@ -28,7 +28,7 @@ from ..models import (
     TranscriptEntry,
     UserMessageModel,
 )
-from ..parser import report_damaged
+from ..parser import report_damaged, report_unreadable
 from ..rollouts import RolloutDamaged, open_rollout, rollout_id, rollout_names, stat_rollout
 from ..utils import PrefixId
 from .base import Harness, ProviderSession, project_identity as shared_project_identity
@@ -146,19 +146,23 @@ class CodexProvider:
 
     @staticmethod
     def _read_meta(path: Path) -> _RolloutMeta | None:
+        """The rollout's header, or None for one that says nothing usable.
+
+        Without it nobody can tell whose chat the file is, so it is left out of
+        every search; unless it is simply new or gone, that is reported.
+        """
+        line = b""
         try:
             with open_rollout(path) as stream:
                 line = stream.readline()
             data = orjson.loads(line)
-            if not isinstance(data, dict) or data.get("type") != "session_meta":
-                return None
-            payload = data.get("payload") or {}
-            if not isinstance(payload, dict):
-                return None
+            if data["type"] != "session_meta":
+                raise ValueError("no session header")
+            payload = data["payload"]
             thread_id = payload.get("id") or payload.get("session_id")
-            cwd = payload.get("cwd")
+            cwd = payload["cwd"]
             if not isinstance(thread_id, str) or not isinstance(cwd, str):
-                return None
+                raise ValueError("incomplete session header")
             history = payload.get("history_base")
             history = history if isinstance(history, dict) else {}
             history_base = history.get("thread_id")
@@ -177,8 +181,12 @@ class CodexProvider:
         except RolloutDamaged:
             report_damaged(path)
             return None
-        except (OSError, orjson.JSONDecodeError, AttributeError, TypeError):
-            return None
+        except FileNotFoundError:
+            return None  # deleted since it was listed
+        except (OSError, ValueError, LookupError, AttributeError, TypeError):
+            if line.endswith(b"\n") or not path.suffix == ".jsonl":
+                report_unreadable(path)
+            return None  # otherwise its first line is still being written
 
     def discover_sessions(self, projects: Sequence[str] | None = None) -> list[ProviderSession]:
         wanted = (

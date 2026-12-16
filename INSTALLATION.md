@@ -40,13 +40,13 @@ The history tools in project-mining use `uv` to run a Python 3.11+ MCP server. `
 
 By default, cc-explorer reads the Claude Code and Codex records on the machine running its server. To also read another store of Codex-format rollouts, such as an app that keeps its agent transcripts that way, set `CC_EXPLORER_CODEX_HOMES` to its folder (a path list) in the server's environment.
 
-To search history on your other computers as well, install the plugin on each one and set `CC_EXPLORER_HOSTS` in the server's environment to a comma-separated list of SSH hosts. Each computer reads its own files over your existing SSH setup; nothing is copied, and a computer that is unreachable is named in the results.
+To search history on your other computers as well, install the plugin on each one and set `CC_EXPLORER_HOSTS` in the server's environment to a comma-separated list of SSH hosts. Each computer reads its own files over your existing SSH setup; nothing is copied, and results from all of them come back as one answer. When a computer cannot be searched, the result says what is missing. Keep the plugin on the same version everywhere: computers on versions that do not match report each other as not searched.
 
 ```text
 CC_EXPLORER_HOSTS=laptop=my-ssh-alias,workstation
 ```
 
-Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end, and `CC_EXPLORER_HOST_TIMEOUT` (default 600 seconds) limits how long a search waits for other computers. If you configure the server yourself in Codex, set its `tool_timeout_sec` higher than that; Codex gives up after 300 seconds by default.
+Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end, and `CC_EXPLORER_HOST_TIMEOUT` (default 600 seconds) limits how long a call waits for other computers. If you configure the server yourself in Codex, set its `tool_timeout_sec` higher than that; Codex gives up after 300 seconds by default.
 
 cc-explorer logs warnings, failures and how long each call took to `cc-explorer.log`, in `~/.local/state/cc-explorer/log/` on Linux and `~/Library/Logs/cc-explorer/` on macOS. The log leaves out search terms and conversation text. When another computer could not be searched, this is where SSH's own error is. cc-explorer never trims the file, so it keeps growing unless the system rotates it. Replace `YOU` in one of these and install it as root:
 

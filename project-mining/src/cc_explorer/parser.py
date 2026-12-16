@@ -233,6 +233,8 @@ class ParserDiagnostics:
     unsupported: int = 0
     # Compressed transcripts that could only be read in part, or not at all.
     damaged: set[Path] = field(default_factory=set)
+    # Transcripts left out altogether because nothing says whose they are.
+    unreadable: set[Path] = field(default_factory=set)
     _paths: set[Path] = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -266,6 +268,12 @@ class ParserDiagnostics:
                 "compressed transcripts damaged; only the part before the damage was read",
                 transcripts=len(self.damaged),
                 examples=[str(path) for path in sorted(self.damaged)[:5]],
+            )
+        if self.unreadable:
+            logs.warning(
+                "transcripts skipped because their header could not be read",
+                transcripts=len(self.unreadable),
+                examples=[str(path) for path in sorted(self.unreadable)[:5]],
             )
 
 
@@ -301,6 +309,13 @@ def report_damaged(path: Path) -> None:
     with collect_parser_diagnostics() as diagnostics:
         with diagnostics._lock:
             diagnostics.damaged.add(path)
+
+
+def report_unreadable(path: Path) -> None:
+    """Count a transcript that was skipped because its header could not be read."""
+    with collect_parser_diagnostics() as diagnostics:
+        with diagnostics._lock:
+            diagnostics.unreadable.add(path)
 
 
 # Parsed pydantic entry graphs occupy ~1.8x the raw file bytes on the heap

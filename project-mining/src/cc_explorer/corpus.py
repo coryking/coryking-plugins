@@ -144,14 +144,14 @@ class ProjectInfo:
 
     `path` is the canonical main-worktree path (the git repo root); `encoded_dirs`
     are every `~/.claude/projects/<encoded>/` directory that pools into it (main
-    plus linked worktrees). `session_count` and `last_active` are cheap aggregates
-    over those dirs (file count and max mtime — no transcript parse).
+    plus linked worktrees). `chats` and `last_active` come from those dirs' file
+    names and modification times, with no transcript parse.
     """
 
     path: str
     name: str
     encoded_dirs: list[Path] = field(default_factory=list)
-    session_count: int = 0
+    chats: set[str] = field(default_factory=set)  # harness:session
     last_active: Optional[datetime] = None
 
 
@@ -262,7 +262,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         proj.encoded_dirs.append(enc)
 
         for jsonl in jsonls:
-            proj.session_count += 1
+            proj.chats.add(f"{Harness.claude.value}:{jsonl.stem}")
             try:
                 mtime = datetime.fromtimestamp(jsonl.stat().st_mtime, tz=timezone.utc)
             except OSError:
@@ -279,7 +279,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         if proj is None:
             proj = ProjectInfo(path=repo, name=Path(repo).name)
             pooled[repo] = proj
-        proj.session_count += 1
+        proj.chats.add(f"{Harness.codex.value}:{ref.session_id.full}")
         try:
             mtime = datetime.fromtimestamp(stat_rollout(ref.path).st_mtime, tz=timezone.utc)
         except OSError:

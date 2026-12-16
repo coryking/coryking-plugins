@@ -150,17 +150,20 @@ def _host_running(command: str) -> RemoteHost:
     return RemoteHost(HostSpec("there", "alias"), connect=connect)
 
 
-@pytest.mark.parametrize(("code", "stage"), [(255, "connecting"), (127, "starting")])
-def test_a_failed_connection_logs_everything_ssh_said(logged, code, stage):
+@pytest.mark.parametrize(("code", "stage", "problem"), [
+    (255, "connecting", "was not reachable"),
+    (127, "starting", "could not start cc-explorer"),
+])
+def test_a_failed_connection_logs_everything_ssh_said(logged, code, stage, problem):
     host = _host_running(f"echo first line >&2; echo last line >&2; exit {code}")
 
     async def go():
         with pytest.raises(HostUnavailable) as failed:
-            await host.call("read_turn", {"turn": "t"})
+            await host.answer("read_turn", {"turn": "t"})
         await host.close()
         return str(failed.value)
 
-    assert asyncio.run(go()) == "last line"
+    assert asyncio.run(go()) == problem
     [event] = [e for e in logged.take() if "host" in e]
     assert (event["host"], event["target"], event["stage"]) == ("there", "alias", stage)
     assert event["exit_code"] == code
@@ -172,7 +175,8 @@ def test_a_failure_during_a_search_is_logged_without_the_search(logged, tmp_path
     server = tmp_path / "server.py"
     server.write_text(
         "import os, sys\nfrom fastmcp import FastMCP\nserver = FastMCP('x')\n"
-        "@server.tool\ndef search_projects(patterns: list[str]) -> dict:\n"
+        "@server.tool\ndef answer_1(tool: str, arguments: dict) -> dict:\n"
+        "    patterns = arguments['patterns']\n"
         "    print('died on', patterns, patterns[0], file=sys.stderr, flush=True)\n"
         "    os._exit(3)\n"
         "server.run()\n"
@@ -181,7 +185,7 @@ def test_a_failure_during_a_search_is_logged_without_the_search(logged, tmp_path
 
     async def go():
         with pytest.raises(HostUnavailable):
-            await host.call("search_projects", {"patterns": [TERM]})
+            await host.answer("search_projects", {"patterns": [TERM]})
         await host.close()
 
     asyncio.run(go())
@@ -194,14 +198,14 @@ def test_an_error_answered_by_another_machine_is_logged_without_the_search(logge
     server = FastMCP("there")
 
     @server.tool
-    def search_projects(patterns: list[str]) -> dict:
-        raise ToolError(f"Ambiguous project name; was looking for {patterns[0]}")
+    def answer_1(tool: str, arguments: dict) -> dict:
+        raise ToolError(f"Ambiguous project name; was looking for {arguments['patterns'][0]}")
 
     host = RemoteHost(HostSpec("there", "there"), connect=lambda _stderr: Client(server))
 
     async def go():
         with pytest.raises(ToolError, match="Ambiguous"):
-            await host.call("search_projects", {"patterns": [TERM]})
+            await host.answer("search_projects", {"patterns": [TERM]})
         await host.close()
 
     asyncio.run(go())

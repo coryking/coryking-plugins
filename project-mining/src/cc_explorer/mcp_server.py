@@ -11,8 +11,10 @@ import asyncio
 import json
 import os
 import re
+import socket
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Annotated, Literal, Optional, TypeVar
 
@@ -20,11 +22,11 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
-from mcp.types import CallToolRequestParams, TextContent
+from mcp.types import CallToolRequestParams
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
-from . import logs
+from . import coverage, logs
 from ._claude_paths import _get_projects_dir
 from .activity import build_activity_timeline
 from .usage import get_report as build_usage_report, get_observations as build_usage_observations
@@ -49,23 +51,30 @@ from .corpus import (
     resolve_project,
     resolve_projects,
 )
+from .everywhere import Everywhere, HostMiddleware, rendered
 from .failures import narrow_to_error_sessions, survey_failures as run_failure_survey
 from .formatting import matches_id
 from .live_session import live_owner
 from .models import FailureKind, TranscriptStats, parse_hide, parse_kinds
 from .param_repair import argument_error_message, repair_arguments
-from .parser import collect_parser_diagnostics, load_conversations, load_transcript
+from .parser import (
+    ParserDiagnostics,
+    collect_parser_diagnostics,
+    load_conversations,
+    load_transcript,
+)
 from .providers import Harness
 from .providers.codex import CodexProvider
+from .records import ProjectRecords, SearchRecords, without_chats
 from .remote import (
-    SERVER_VERSION,
+    ANSWERING,
     RemoteHost,
-    RemoteHostsMiddleware,
     configured_harnesses,
     configured_hosts,
     configured_timeout,
 )
 from .resolve import (
+    NotHere,
     resolve_artifacts,
     resolve_unique_ref,
     resolve_unique_ref_or_none,
@@ -81,6 +90,7 @@ from .responses import (
     ConvertSessionResponse,
     DeleteConversionsResponse,
     DeletedConversion,
+    GrepRecords,
     GrepSessionResponse,
     GrepSessionsResponse,
     ProjectListResponse,
@@ -90,6 +100,7 @@ from .responses import (
     SearchProjectsResponse,
     SessionAgentsResponse,
     SessionListResponse,
+    SessionRecords,
     SessionToolAuditResponse,
     SurveyFailuresResponse,
 )
@@ -128,8 +139,9 @@ when context matters. Empty discovery results are successful results. Agent-fore
 tools inspect Claude children; Codex children are separate sessions. Usage reports
 measure observed tokens, not money. Conversion tools create or mutate marked copies
 only; they never modify original sessions. Resume support depends on the harness.
-Where tools take `host`, searches cover every machine: check incomplete_hosts, and
-pass a result's host to follow-up reads.
+Searches and lookups cover every configured machine; `host` labels what came from
+another one. `missing_history` comes first when a result could not cover everything
+you asked for, so account for it.
 """
 
 # =============================================================================
@@ -261,13 +273,13 @@ async def _conversion_reaper_lifespan(server: "FastMCP"):
     try:
         yield {}
     finally:
-        await _remote_hosts.close()
+        await _everywhere.close()
         await asyncio.to_thread(_run_reaper, "shutdown")
 
 
 mcp = FastMCP(
     "cc-explorer",
-    version=SERVER_VERSION,
+    version=package_version("cc-explorer"),
     instructions=_INSTRUCTIONS,
     lifespan=_conversion_reaper_lifespan,
 )
@@ -371,11 +383,13 @@ class CallLogMiddleware(Middleware):
             return result
 
 
-class ParserDiagnosticsMiddleware(Middleware):
-    """Bound parser diagnostics to one summary per tool call, including failures.
+class MissingHistoryMiddleware(Middleware):
+    """Puts what a result leaves out ahead of the result.
 
-    Damaged compressed transcripts also reach the caller, on any tool: text that
-    could not be decoded must not pass for text that did not match.
+    Everything that finds history missing reports to `coverage` or to the parser's
+    diagnostics; this is the one place that tells the caller, on results and on
+    errors alike. Text that was never read must not pass for text that did not
+    match. Also bounds parser diagnostics to one logged summary per call.
     """
 
     async def on_call_tool(
@@ -383,40 +397,57 @@ class ParserDiagnosticsMiddleware(Middleware):
         context: MiddlewareContext[CallToolRequestParams],
         call_next: CallNext[CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        with collect_parser_diagnostics() as diagnostics:
+        with coverage.collect() as notes, collect_parser_diagnostics() as diagnostics:
+            if notes is None:  # a call made by another one, which reports for both
+                return await call_next(context)
             try:
                 result = await call_next(context)
             except ToolError as exc:
-                if not diagnostics.damaged:
+                _note_transcripts(diagnostics)
+                if not notes:
                     raise
-                raise ToolError(f"{exc} ({_damage_note(diagnostics.damaged)})") from exc
-            if diagnostics.damaged:
-                if result.structured_content is not None:
-                    result.structured_content["damaged_transcripts"] = len(diagnostics.damaged)
-                result.content.append(
-                    TextContent(type="text", text=_damage_note(diagnostics.damaged))
-                )
-            return result
+                raise type(exc)("\n".join([str(exc), *notes])) from exc
+            _note_transcripts(diagnostics)
+            if not notes:
+                return result
+            return rendered({"missing_history": list(notes), **(result.structured_content or {})})
 
 
-def _damage_note(damaged: set[Path]) -> str:
-    return (
-        f"damaged_transcripts: {len(damaged)} compressed Codex transcript(s) could not "
-        "be fully decoded; anything after the damage is missing from this result, "
-        f"e.g. {min(damaged)}"
-    )
+def _note_transcripts(diagnostics: ParserDiagnostics) -> None:
+    here = socket.gethostname().split(".")[0]
+    if damaged := len(diagnostics.damaged):
+        coverage.note(
+            f"Warning: {damaged} Codex chat(s) on {here} are damaged, so anything in them "
+            "after the damage is missing from these results."
+        )
+    if unreadable := len(diagnostics.unreadable):
+        coverage.note(
+            f"Warning: {unreadable} Codex chat(s) on {here} could not be read, so these "
+            "results do not include them."
+        )
 
 
 mcp.add_middleware(CallLogMiddleware())
-mcp.add_middleware(ParserDiagnosticsMiddleware())
+mcp.add_middleware(MissingHistoryMiddleware())
 mcp.add_middleware(ParameterRepairMiddleware())
-# Innermost, so arguments are already repaired when another machine gets them.
-_remote_hosts = RemoteHostsMiddleware(
+_everywhere = Everywhere(
+    mcp,
     [RemoteHost(spec) for spec in configured_hosts()],
     configured_harnesses(),
     configured_timeout(),
 )
-mcp.add_middleware(_remote_hosts)
+# Innermost, so arguments are already repaired when another machine gets them.
+mcp.add_middleware(
+    HostMiddleware(
+        _everywhere,
+        one_machine={
+            "get_usage_report": ("this usage report", None),
+            "get_usage_observations": ("this usage report", None),
+            "get_activity_timeline": ("this timeline", ["claude"]),
+            "survey_failures": ("this survey", ["claude"]),
+        },
+    )
+)
 
 _TOOL_ANNOTATIONS = {"readOnlyHint": True, "openWorldHint": False}
 
@@ -472,28 +503,6 @@ HarnessesParam = Annotated[
 ]
 
 
-def _load_all_sessions(
-    projects: list[str] | None,
-    harnesses: list[str] | None = None,
-    after: datetime | None = None,
-) -> tuple[list[SessionInfo], list[str]]:
-    """Load sessions across the selected projects (omit/empty ⇒ all projects).
-
-    Returns (sessions, resolved_project_paths). Discovery pools across git
-    worktrees and de-duplicates by session id (Corpus.discover); every ref is
-    then promoted, so this PARSES the whole selection. Only the inventory tool
-    (list_project_sessions, CWD-scoped by default) should use it — scoped tools
-    narrow to refs first and promote only what they need.
-    """
-    proj_paths = resolve_projects(projects)
-    corpus = Corpus.discover(proj_paths, harnesses=harnesses)
-    if after:
-        corpus = corpus.written_since(_as_utc(after))
-    sessions = promote_refs(corpus.refs)
-    sort_sessions_newest_first(sessions)
-    return sessions, proj_paths
-
-
 def _resolve_session(
     session: str,
     projects: list[str] | None,
@@ -509,7 +518,7 @@ def _resolve_session(
     ref = resolve_unique_ref(corpus.refs, session)
     info = SessionInfo.load(ref)
     if info is None:
-        raise ToolError(f"No session matching: {session}")
+        raise NotHere(f"No session matching: {session}")
     return info
 
 
@@ -762,8 +771,8 @@ def get_usage_observations(
         raise ToolError(str(exc)) from exc
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
-def list_projects(harnesses: HarnessesParam = None) -> ProjectListResponse:
+@_everywhere.gathered(ProjectListResponse.combine)
+def list_projects(harnesses: HarnessesParam = None) -> ProjectRecords:
     """List every project cc-explorer can see, one row per repo (worktrees flattened).
 
     The cross-project orientation step — like `ls` over `~/.claude/projects`, but
@@ -773,13 +782,15 @@ def list_projects(harnesses: HarnessesParam = None) -> ProjectListResponse:
     first. Use this when you're not sure which project holds a conversation, then
     search_projects to find the phrase or list_project_sessions to drill in.
     """
-    projects = discover_projects(harnesses)
-    if not projects:
-        raise ToolError("No Claude Code or Codex transcript projects found")
-    return ProjectListResponse.from_projects(projects)
+    return ProjectRecords.of(discover_projects(harnesses))
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+def _current_project(arguments: dict) -> dict:
+    """Settle the default here: another machine's current directory is its own."""
+    return {**arguments, "projects": arguments.get("projects") or [str(Path.cwd())]}
+
+
+@_everywhere.gathered(SessionListResponse.combine, prepare=_current_project)
 def list_project_sessions(
     projects: Annotated[
         list[str] | None,
@@ -810,19 +821,22 @@ def list_project_sessions(
         datetime | None,
         Field(description="Only sessions that had started by this datetime."),
     ] = None,
-) -> SessionListResponse:
+) -> SessionRecords:
     """List sessions and statistics. Defaults to the current project; empty filters return an empty list. agents counts direct dispatches; agents_present includes discovered workflow children. Browsing token estimates are not usage accounting."""
-    proj_sel = projects if projects else [str(Path.cwd())]
-    sessions, _ = _load_all_sessions(proj_sel, harnesses, after)
+    corpus = Corpus.discover(resolve_projects(projects), harnesses=harnesses)
+    unknown = without_chats(projects, (ref.project_path for ref in corpus.refs))
+    if after:
+        corpus = corpus.written_since(_as_utc(after))
+    sessions = promote_refs(corpus.refs)
     sessions = [s for s in sessions if s.message_count >= min_messages]
     sessions = [s for s in sessions if s.stats.tool_use_count >= min_tools]
     sessions = [s for s in sessions if s.agents_present >= min_agents]
     sessions = _started_by(sessions, before)
 
-    return SessionListResponse.from_sessions(sessions, current_session=_current_session_id())
+    return SessionRecords.of(sessions, _current_session_id(), unknown)
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.gathered(SearchProjectsResponse.combine)
 def search_projects(
     patterns: Annotated[
         list[str],
@@ -860,19 +874,22 @@ def search_projects(
         bool,
         Field(description=_ERRORS_ONLY_DESC),
     ] = False,
-) -> SearchProjectsResponse:
+) -> SearchRecords:
     """Search case-insensitive regex patterns across projects and both harnesses. Defaults to role='all' and excludes the calling session. Returns per-pattern counts and bounded example locators; zero matches is a normal empty result. Follow examples with grep or read_turn."""
     if not patterns:
         raise ToolError("patterns must contain at least one pattern")
     proj_paths = resolve_projects(projects)
     corpus = Corpus.discover(proj_paths, harnesses=harnesses)
+    unknown = without_chats(projects, (ref.project_path for ref in corpus.refs))
     if after:
         corpus = corpus.written_since(_as_utc(after))
 
-    def empty_result(excluded=None):
-        return SearchProjectsResponse(
-            total_hits=0, projects_searched=len(proj_paths), matches=[],
-            excluded_current_session=excluded,
+    def found(excluded: PrefixId | None = None, results=()) -> SearchRecords:
+        return SearchRecords(
+            projects=proj_paths,
+            without_chats=unknown,
+            excluded_current_session=excluded.full if excluded else None,
+            patterns=SearchRecords.matches(results),
         )
 
     # errors_only narrows the corpus BEFORE the pattern prefilter: `is_error` is
@@ -881,7 +898,7 @@ def search_projects(
     if errors_only:
         corpus, _ = narrow_to_error_sessions(corpus)
         if not corpus.refs:
-            return empty_result()
+            return found()
 
     base_types = ENTRY_TYPE_MAP[role]
 
@@ -893,13 +910,13 @@ def search_projects(
     line_hits = corpus.matching_lines(patterns)
     if line_hits is not None:
         if not line_hits:
-            return empty_result()
+            return found()
         heads = [SessionHead.load(ref) for ref, _ in line_hits]
         sort_sessions_newest_first(heads)
         heads = _started_by(heads, before)
         heads, excluded = _exclude_current_session(heads, include_current_session)
         if not heads and excluded:
-            return empty_result(excluded)
+            return found(excluded)
         offsets = {f: o for _, files in line_hits for f, o in files.items()}
         all_results = triage_lines(
             heads,
@@ -914,13 +931,13 @@ def search_projects(
         # promote candidate sessions and parse them whole.
         candidates = corpus.candidate_refs(patterns)
         if not candidates:
-            return empty_result()
+            return found()
         sessions = promote_refs(candidates)
         sort_sessions_newest_first(sessions)
         sessions = _started_by(sessions, before)
         sessions, excluded = _exclude_current_session(sessions, include_current_session)
         if not sessions and excluded:
-            return empty_result(excluded)
+            return found(excluded)
         all_results = triage_multi(
             sessions,
             patterns,
@@ -929,18 +946,10 @@ def search_projects(
             errors_only=errors_only,
         )
 
-    # Check if anything matched
-    if not any(r for _, results in all_results for r in results):
-        return empty_result(excluded)
-
-    return SearchProjectsResponse.from_triage(
-        all_results,
-        projects_searched=len(proj_paths),
-        excluded_current_session=excluded,
-    )
+    return found(excluded, all_results)
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def grep_session(
     session: Annotated[
         str,
@@ -1031,7 +1040,11 @@ def grep_session(
     ).bound_excerpts(max_chars)
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+def _sessions_not_here(records: GrepRecords, arguments: dict) -> dict | None:
+    return {**arguments, "sessions": records.not_found} if records.not_found else None
+
+
+@_everywhere.gathered(GrepSessionsResponse.combine, still_wanted=_sessions_not_here)
 def grep_sessions(
     sessions: Annotated[
         list[str],
@@ -1087,7 +1100,7 @@ def grep_sessions(
         int,
         Field(description="Total rendered excerpt-character budget across all patterns/sessions, excluding JSON and metadata. Default 12000; omitted blocks retain hit counts and overflow markers.", ge=1000, le=100000),
     ] = 12000,
-) -> GrepSessionsResponse:
+) -> GrepRecords:
     """Search several sessions for the same patterns in one call. Defaults to role='all'. Zero-hit sessions are omitted; unresolved ids appear in not_found, with an error only when no requested id resolves. Hit counts survive excerpt limits; max_chars bounds all sessions together."""
     if not sessions:
         raise ToolError("sessions must contain at least one session id")
@@ -1111,9 +1124,6 @@ def grep_sessions(
             not_found.append(sid)
         else:
             resolved.append(info)
-
-    # All-prefix-failure is handled together with all-pattern-failure below,
-    # so the caller gets one consistent error path.
 
     base_types = ENTRY_TYPE_MAP[role]
 
@@ -1145,16 +1155,10 @@ def grep_sessions(
             )
         )
 
-    if not_found and len(not_found) == len(sessions):
-        raise ToolError(f"No sessions matched: {', '.join(not_found)}")
-
-    return GrepSessionsResponse(
-        sessions=session_responses,
-        not_found=not_found or None,
-    ).bound_excerpts(max_chars)
+    return GrepRecords(sessions=session_responses, not_found=not_found)
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def read_turn(
     turn: Annotated[
         str,
@@ -1165,7 +1169,7 @@ def read_turn(
     session: Annotated[
         str | None,
         Field(
-            description="Session ID or prefix. Optional — turn UUIDs are globally unique, but pass this to narrow the search explicitly.",
+            description="Session ID or prefix the turn is in. Pass it whenever you have it: finding a Codex turn without it can mean reading every chat, which takes minutes.",
         ),
     ] = None,
     projects: ProjectsParam = None,
@@ -1193,7 +1197,7 @@ def read_turn(
 
     Like `sed -n '450,470p'` — reads a specific section without pattern matching. Takes a turn UUID (from grep_session output) and returns the surrounding conversation.
 
-    The `session` param is optional: turn UUIDs are globally unique across all sessions in a project, so passing just the turn is enough. Supply `session` only to disambiguate or for belt-and-suspenders clarity.
+    The turn alone is enough to identify it, but pass `session` as well when you have it, which is much faster.
 
     Use the full_length values from grep_session to gauge entry sizes before reading. Use `context=N` to control the radius (turns on each side of the anchor).
     """
@@ -1213,7 +1217,7 @@ def read_turn(
         # escaped literal is always prefilter-safe.
         corpus = Corpus.discover(projects, harnesses=harnesses)
         if not corpus.refs:
-            raise ToolError("No conversations found")
+            raise NotHere("No conversations found")
         candidates = corpus.candidate_refs([re.escape(turn)])
         sessions = promote_refs(candidates)
 
@@ -1239,14 +1243,15 @@ def read_turn(
                 break
 
     if not entries:
-        raise ToolError(f"Turn {turn} not found")
+        # In a chat that is here, a missing turn is missing everywhere.
+        raise (ToolError if session else NotHere)(f"Turn {turn} not found")
 
     return ReadTurnResponse.from_entries(
         session_info, turn, entries, truncate=truncate, hide=hide_set, agent_id=agent_id
     )
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def browse_session(
     session: Annotated[
         str,
@@ -1321,7 +1326,7 @@ def browse_session(
     else:
         artifact = _resolve_browsable_artifact(session, corpus)
         if artifact is None:
-            raise ToolError(f"No session matching: {session}")
+            raise NotHere(f"No session matching: {session}")
         browse_id, browse_path, project_path, worktree = artifact
         browse_source = browse_path
         browse_harness = Harness.claude
@@ -1357,7 +1362,7 @@ def browse_session(
 # =============================================================================
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def list_session_agents(
     session: Annotated[str, Field(description="Session ID or prefix to inspect.")],
     projects: ProjectsParam = None,
@@ -1378,7 +1383,7 @@ def list_session_agents(
     return SessionAgentsResponse.from_session(target, agents)
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def get_agent_detail(
     agent_ids: Annotated[
         list[str],
@@ -1426,7 +1431,7 @@ def get_agent_detail(
         corpus = Corpus.discover(projects).narrow_to_artifact_ids(agent_ids)
         sessions = promote_refs(corpus.refs)
         if not sessions:
-            raise ToolError(f"Agent(s) not found: {', '.join(agent_ids)}")
+            raise NotHere(f"Agent(s) not found: {', '.join(agent_ids)}")
 
     output_dir = Path(task_output_dir).expanduser() if task_output_dir else None
 
@@ -1453,7 +1458,9 @@ def get_agent_detail(
         )
 
     if not details:
-        raise ToolError(f"Agent(s) not found: {', '.join(not_found)}")
+        raise NotHere(f"Agent(s) not found: {', '.join(not_found)}")
+    if not_found:
+        coverage.note(f"Agent(s) not found: {', '.join(not_found)}.", logged=False)
 
     if len(details) == 1:
         return details[0]
@@ -1470,7 +1477,7 @@ def _find_agent(sessions, agent_id: str):
     return None, None
 
 
-@mcp.tool(annotations=_TOOL_ANNOTATIONS)
+@_everywhere.lookup
 def audit_session_tools(
     session: Annotated[
         str,
@@ -1593,6 +1600,7 @@ def get_activity_timeline(
 
     The payload leads with rollups (summary, by-project, per-day) and ends with the per-session list and the sparse time-major grid, so the actionable aggregates survive truncation. Read the output schema for exact field definitions — key ones: a *human turn* is a non-interrupt user message; `interrupts` count mid-turn esc stops (a neutral fact); `turn_min` sums the harness's turn_duration records and is a FLOOR (interrupted turns emit none); subagent activity folds into its parent as agent turns. Agent-team worker sessions (non-null `team`/`team_role`) have user-role turns that are mostly INJECTED BY TEAMMATES (orchestration), not human-typed — those are counted as agent activity, not human turns; `summary.interactive.team_sessions` flags how many such sessions are in the window. Headless (sdk-cli) sessions are machine work — present in the sessions list and timeline grid, but excluded from every interactive attention rollup (active_min, multitask, peaks, the day arrays).
     """
+    coverage.note(_CLAUDE_ONLY.format("timeline"), logged=False)
     result = build_activity_timeline(
         projects=projects,
         after=after,
@@ -1601,6 +1609,9 @@ def get_activity_timeline(
         tz=tz,
     )
     return ActivityTimelineResponse.model_validate(result)
+
+
+_CLAUDE_ONLY = "Warning: this {} reads Claude chats only; Codex chats are not included."
 
 
 def _parse_kinds_or_raise(value: str | None) -> list[FailureKind] | None:
@@ -1658,6 +1669,7 @@ def survey_failures(
 
     Cost scales with the answer: only transcripts whose raw bytes contain a flagged error are parsed, and with `after` set, only those written since. Note the denominator scope — `by_tool.calls` counts calls in the SCANNED transcripts (the ones with at least one error), not corpus-wide, so read it as relative failure density between tools rather than an absolute reliability rate.
     """
+    coverage.note(_CLAUDE_ONLY.format("survey"), logged=False)
     survey = run_failure_survey(
         projects=projects,
         after=after,
@@ -2130,6 +2142,10 @@ def delete_conversions(
         deleted.append(DeletedConversion(id=full_id, kind="subagent", path=str(path)))
 
     return DeleteConversionsResponse(deleted=deleted, refused=refused)
+
+
+if os.environ.get(ANSWERING):
+    _everywhere.answer_others()
 
 
 def main():

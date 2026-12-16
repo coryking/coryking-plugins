@@ -1120,7 +1120,7 @@ def test_session_conversion_artifact_excluded_from_search(fake_claude):
     d.mkdir(parents=True, exist_ok=True)
     _write_jsonl(d / f"{conv_sid}.jsonl", conv_lines)
 
-    sessions, _ = srv._load_all_sessions([PROJECT])
+    sessions = srv.promote_refs(srv.Corpus.discover([PROJECT]).refs)
 
     # Triage: conversion artifact session not in search results.
     from cc_explorer.search import triage_multi
@@ -1230,7 +1230,7 @@ def test_agents_present_excludes_conversion_artifacts(fake_claude):
     conv_agent = "a" + "c" * 16
     _lay_down_subagent(fake_claude, conv_agent, is_conversion_artifact=True)
 
-    sessions, _ = srv._load_all_sessions([PROJECT])
+    sessions = srv.promote_refs(srv.Corpus.discover([PROJECT]).refs)
     parent_session = next(s for s in sessions if str(s.session_id) == SID_PARENT[:8] or s.session_id.full == SID_PARENT)
     assert parent_session.agents_present == 0
 
@@ -1559,7 +1559,7 @@ def test_rewind_atomic_no_tempfile_left_behind(fake_claude):
 
 def test_rewind_resolves_without_parsing_transcripts(fake_claude, monkeypatch):
     """Regression: rewind resolves its artifact by FILENAME alone — it must never
-    call _load_all_sessions (which parses every transcript in the project).
+    call promote_refs over the project (which parses every transcript in the project).
 
     That parse reads every transcript in every selected project — on a real corpus
     a multi-second-to-minute op that blew the MCP request timeout mid-call. Because
@@ -1570,11 +1570,11 @@ def test_rewind_resolves_without_parsing_transcripts(fake_claude, monkeypatch):
 
     def boom(*a, **kw):  # any parse during resolution is the bug
         raise AssertionError(
-            "rewind resolved via _load_all_sessions (full transcript parse) — it "
+            "rewind resolved via promote_refs (full transcript parse) — it "
             "must resolve by filename only (Corpus.narrow_to_artifact_ids + resolve_artifacts)"
         )
 
-    monkeypatch.setattr(srv, "_load_all_sessions", boom)
+    monkeypatch.setattr(srv, "promote_refs", boom)
     resp = srv.rewind_transcript(src_id=RW_AGENT, turn=RW_A1, cut="after")
 
     assert resp.artifact_id == RW_AGENT  # agent id resolved by filename glob

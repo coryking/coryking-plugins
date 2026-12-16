@@ -11,21 +11,43 @@ Conversation text in chats arrays uses pipe-delimited entry line format:
 from __future__ import annotations
 
 import re
-from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import coverage
 from .formatting import format_entry_line, format_session_date, render_trace
 from .providers import Harness
-from .utils import PrefixId, smart_truncate, smart_truncate
+from .records import (
+    MAX_EXAMPLES_PER_PATTERN,
+    Found,
+    ProjectRecords,
+    SearchRecords,
+    found_nowhere,
+    one_copy_each,
+)
+from .resolve import NotHere
+from .utils import PrefixId, smart_truncate
 
 if TYPE_CHECKING:
-    from .corpus import ProjectInfo
     from .failures import FailureSurvey
     from .models import TranscriptStats
-    from .search import MatchHit, PatternTriageResults, SessionInfo
+    from .search import MatchHit, SessionInfo
     from .subagents import SubagentInfo
+
+
+_LONG_AGO = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _note_projects_without_chats(found: Sequence[Found[Any]]) -> None:
+    """A misspelled project must not read as one where nothing matched."""
+    for project in found_nowhere([machine.records.without_chats for machine in found]):
+        coverage.note(
+            f"No chats were found for project {project!r}, so nothing was searched for it.",
+            logged=False,
+        )
 
 
 class SparseModel(BaseModel):
@@ -54,6 +76,7 @@ class SessionSummary(SparseModel):
     session: PrefixId = Field(description="Session identifier — pass this back as the `session` param to other tools.")
     harness: Harness = Field(description="Harness that wrote this transcript: claude or codex.")
     project: str | None = Field(default=None, description="Project this session belongs to — pass to the `projects` param to scope other tools to it. Useful when results span projects.")
+    host: str | None = Field(default=None, description="Machine this came from. Absent for the one answering.")
     date: datetime | None = Field(default=None, description="Timestamp of first message.")
     last_active: datetime | None = Field(default=None, description="Timestamp of last message.")
     title: str | None = Field(default=None, description="Auto-generated title from first human message.")
@@ -121,6 +144,7 @@ class ProjectSummary(SparseModel):
     name: str = Field(description="Project basename, for display.")
     sessions: int = Field(description="Number of conversation transcripts, summed across the project's worktrees.")
     last_active: datetime | None = Field(default=None, description="Most recent transcript modification time.")
+    host: str | None = Field(default=None, description="The only machine with chats from this project, when that is not the one answering.")
 
 
 class ProjectListResponse(SparseModel):
@@ -130,24 +154,60 @@ class ProjectListResponse(SparseModel):
     projects: list[ProjectSummary] = Field(description="Projects, most recently active first.")
 
     @classmethod
-    def from_projects(cls, projects: list[ProjectInfo]) -> ProjectListResponse:
-        return cls(
-            total=len(projects),
-            projects=[
-                ProjectSummary(
-                    path=p.path,
-                    name=p.name,
-                    sessions=p.session_count,
-                    last_active=p.last_active,
-                )
-                for p in projects
-            ],
-        )
+    def combine(
+        cls, found: Sequence[Found[ProjectRecords]], arguments: dict[str, Any]
+    ) -> ProjectListResponse:
+        chats: dict[str, set[str]] = {}
+        active: dict[str, list[datetime]] = {}
+        hosts: dict[str, list[str | None]] = {}
+        for machine in found:
+            for project in machine.records.projects:
+                chats.setdefault(project.path, set()).update(project.chats)
+                hosts.setdefault(project.path, []).append(machine.host)
+                active.setdefault(project.path, [])
+                if project.last_active:
+                    active[project.path].append(project.last_active)
+        projects = [
+            ProjectSummary(
+                path=path,
+                name=Path(path).name,
+                sessions=len(ids),
+                last_active=max(active[path], default=None),
+                host=hosts[path][0] if len(hosts[path]) == 1 else None,
+            )
+            for path, ids in chats.items()
+        ]
+        projects.sort(key=lambda p: p.last_active or _LONG_AGO, reverse=True)
+        return cls(total=len(projects), projects=projects)
 
 
 # =============================================================================
 # list_project_sessions
 # =============================================================================
+
+
+class SessionRecords(BaseModel):
+    """One machine's sessions, for `SessionListResponse.combine`."""
+
+    sessions: list[SessionSummary]
+    without_chats: list[str] = []
+
+    @classmethod
+    def of(
+        cls,
+        sessions: Sequence[SessionInfo],
+        current_session: str | None = None,
+        without_chats: Sequence[str] = (),
+    ) -> SessionRecords:
+        return cls(
+            sessions=[
+                SessionSummary.from_session_info(
+                    s, is_current=current_session is not None and s.session_id == current_session
+                )
+                for s in sessions
+            ],
+            without_chats=list(without_chats),
+        )
 
 
 class SessionListResponse(SparseModel):
@@ -157,28 +217,23 @@ class SessionListResponse(SparseModel):
     sessions: list[SessionSummary] = Field(description="Session summaries, most recent first.")
 
     @classmethod
-    def from_sessions(
-        cls,
-        sessions: list[SessionInfo],
-        current_session: str | None = None,
+    def combine(
+        cls, found: Sequence[Found[SessionRecords]], arguments: dict[str, Any]
     ) -> SessionListResponse:
-        return cls(
-            total=len(sessions),
-            sessions=[
-                SessionSummary.from_session_info(
-                    s, is_current=current_session is not None and s.session_id == current_session
-                )
-                for s in sessions
-            ],
-        )
+        _note_projects_without_chats(found)
+        best: dict[str, SessionSummary] = {}
+        for machine in found:
+            for session in machine.records.sessions:
+                held = best.get(session.identity or "")
+                if held is None or (session.last_active or _LONG_AGO) > (held.last_active or _LONG_AGO):
+                    best[session.identity or ""] = session.model_copy(update={"host": machine.host})
+        sessions = sorted(best.values(), key=lambda s: s.date or _LONG_AGO, reverse=True)
+        return cls(total=len(sessions), sessions=sessions)
 
 
 # =============================================================================
 # search_projects
 # =============================================================================
-
-
-MAX_EXAMPLES_PER_PATTERN = 10
 
 
 class SearchHitExample(SparseModel):
@@ -193,6 +248,7 @@ class SearchHitExample(SparseModel):
     project: str = Field(description="Project the hit lives in — pass to the `projects` param of other tools to scope to it.")
     harness: Harness = Field(description="Harness that wrote the matching transcript.")
     session: PrefixId = Field(description="Session containing the hit.")
+    host: str | None = Field(default=None, description="Machine this came from. Absent for the one answering.")
     date: str | None = Field(default=None, description="When the message shown was sent (YYYY-MM-DD).")
     agent: PrefixId | None = Field(
         default=None,
@@ -234,65 +290,49 @@ class SearchProjectsResponse(SparseModel):
     )
 
     @classmethod
-    def from_triage(
-        cls,
-        all_results: PatternTriageResults,
-        projects_searched: int,
-        excluded_current_session: PrefixId | None = None,
+    def combine(
+        cls, found: Sequence[Found[SearchRecords]], arguments: dict[str, Any]
     ) -> SearchProjectsResponse:
-        """Build from triage over a flattened cross-project session list.
-
-        Each TriageResult carries its session's `project_path`, so project
-        provenance is read straight off the result — no per-project bookkeeping
-        in the tool layer.
-        """
+        """Total, rank and cut the matches of every machine, once."""
+        _note_projects_without_chats(found)
         matches: list[PatternMatch] = []
-        grand_total = 0
-        for pat, results in all_results:
-            total_hits = sum(r.count for r in results)
-            if total_hits == 0:
+        for pattern in dict.fromkeys(p for machine in found for p in machine.records.patterns):
+            chats = one_copy_each(found, pattern)
+            if not chats:
                 continue
-            grand_total += total_hits
-
-            distinct_projects = {r.session.project_path for r in results if r.session.project_path}
-
             # Hottest sessions first; examples capped to bound tokens.
-            ranked = sorted(results, key=lambda r: r.count, reverse=True)
+            chats.sort(key=lambda held: held[1].count, reverse=True)
             examples = [
                 SearchHitExample(
-                    project=r.session.project_path or "",
-                    harness=r.session.harness,
-                    session=PrefixId(r.session.session_id),
-                    date=format_session_date(r.example_at) or None,
-                    agent=r.agent_id,
-                    excerpt=r.example,
+                    project=chat.project,
+                    harness=Harness(chat.harness),
+                    session=PrefixId(chat.session),
+                    host=host,
+                    date=format_session_date(chat.example_at) or None,
+                    agent=PrefixId(chat.agent) if chat.agent else None,
+                    excerpt=chat.example,
                 )
-                for r in ranked
-                if r.example
-            ][:MAX_EXAMPLES_PER_PATTERN] or None
-
+                for host, chat in chats
+                if chat.example
+            ][:MAX_EXAMPLES_PER_PATTERN]
             matches.append(
                 PatternMatch(
-                    pattern=pat,
-                    hits=total_hits,
-                    projects=len(distinct_projects),
-                    sessions=len(results),
-                    examples=examples,
+                    pattern=pattern,
+                    hits=sum(chat.count for _, chat in chats),
+                    projects=len({chat.project for _, chat in chats if chat.project}),
+                    sessions=len(chats),
+                    examples=examples or None,
                 )
             )
-
         matches.sort(key=lambda m: m.hits, reverse=True)
+        excluded = next((m.records.excluded_current_session for m in found), None)
         return cls(
-            total_hits=grand_total,
-            projects_searched=projects_searched,
+            total_hits=sum(m.hits for m in matches),
+            projects_searched=len({p for machine in found for p in machine.records.projects}),
             matches=matches,
-            excluded_current_session=excluded_current_session,
+            excluded_current_session=PrefixId(excluded) if excluded else None,
         )
 
-
-# =============================================================================
-# grep_session
-# =============================================================================
 
 
 class MatchBlock(SparseModel):
@@ -387,6 +427,7 @@ class GrepSessionResponse(SparseModel):
     )
     session: PrefixId = Field(description="Session identifier.")
     harness: Harness = Field(description="Harness that wrote this transcript.")
+    host: str | None = Field(default=None, description="Machine this came from. Absent for the one answering.")
     project: str | None = Field(
         default=None,
         description="Project this session belongs to. Present when the session was located across projects.",
@@ -500,6 +541,13 @@ class GrepSessionResponse(SparseModel):
         )
 
 
+class GrepRecords(BaseModel):
+    """One machine's matches in the requested sessions, before any size limit."""
+
+    sessions: list[GrepSessionResponse]
+    not_found: list[str]
+
+
 class GrepSessionsResponse(SparseModel):
     """Pattern matches across multiple sessions in a single call.
 
@@ -521,6 +569,24 @@ class GrepSessionsResponse(SparseModel):
         default=None,
         description="Session prefixes the caller passed that did not resolve to any session. Present only when at least one prefix failed to resolve and at least one resolved — when every prefix fails the tool raises ToolError instead.",
     )
+
+    @classmethod
+    def combine(
+        cls, found: Sequence[Found[GrepRecords]], arguments: dict[str, Any]
+    ) -> GrepSessionsResponse:
+        requested = [PrefixId(session) for session in arguments["sessions"]]
+        missing = found_nowhere([machine.records.not_found for machine in found])
+        if len(missing) == len(requested):
+            raise NotHere(f"No sessions matched: {', '.join(missing)}")
+        sessions = [
+            session.model_copy(update={"host": machine.host})
+            for machine in found
+            for session in machine.records.sessions
+        ]
+        sessions.sort(key=lambda s: next(i for i, r in enumerate(requested) if r == s.session))
+        return cls(sessions=sessions, not_found=missing or None).bound_excerpts(
+            arguments["max_chars"]
+        )
 
     def bound_excerpts(self, max_chars: int) -> GrepSessionsResponse:
         """Mutate and return self, sharing one excerpt budget across sessions."""

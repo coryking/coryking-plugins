@@ -63,7 +63,7 @@ def test_worktrees_flatten_into_one_repo(tmp_path):
     proj = result[0]
     assert proj.path == "/repo/main"  # git's main worktree (first entry)
     assert proj.name == "main"
-    assert proj.session_count == 2  # pooled across both encoded dirs
+    assert len(proj.chats) == 2  # pooled across both encoded dirs
     assert len(proj.encoded_dirs) == 2
 
 
@@ -80,7 +80,7 @@ def test_non_git_cwd_pools_under_itself(tmp_path):
 
     by_path = {proj.path: proj for proj in result}
     assert set(by_path) == {"/repo/main", "/loose/dir"}
-    assert by_path["/loose/dir"].session_count == 1
+    assert len(by_path["/loose/dir"].chats) == 1
 
 
 def test_cwd_recovered_from_later_line(tmp_path):

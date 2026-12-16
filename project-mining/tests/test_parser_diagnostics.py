@@ -120,10 +120,10 @@ def test_changed_file_replaces_cached_diagnostics(tmp_path, logged):
 
 def test_concurrent_calls_do_not_merge_diagnostics(tmp_path, logged):
     from fastmcp import FastMCP
-    from cc_explorer.mcp_server import ParserDiagnosticsMiddleware
+    from cc_explorer.mcp_server import MissingHistoryMiddleware
 
     server = FastMCP("diagnostics-test")
-    server.add_middleware(ParserDiagnosticsMiddleware())
+    server.add_middleware(MissingHistoryMiddleware())
     paths = [tmp_path / "first.jsonl", tmp_path / "second.jsonl"]
     write_transcript(paths[0])
     write_transcript(paths[1], broken=False)
@@ -157,10 +157,10 @@ def test_concurrent_calls_do_not_merge_diagnostics(tmp_path, logged):
 def test_failed_call_reports_and_does_not_leak_into_next_call(tmp_path, logged):
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
-    from cc_explorer.mcp_server import ParserDiagnosticsMiddleware
+    from cc_explorer.mcp_server import MissingHistoryMiddleware
 
     server = FastMCP("diagnostics-test")
-    server.add_middleware(ParserDiagnosticsMiddleware())
+    server.add_middleware(MissingHistoryMiddleware())
     path = tmp_path / "failure.jsonl"
     write_transcript(path)
 
