@@ -124,7 +124,7 @@ def test_is_current_omitted_from_serialization_when_false():
 
 def test_search_response_surfaces_excluded():
     other = _session(OTHER_ID)
-    triage = [("foo", [TriageResult(session=other, count=3, first_match_example="foo bar")])]
+    triage = [("foo", [TriageResult(session=other, count=3, example="foo bar")])]
     resp = SearchProjectsResponse.from_triage(
         triage, projects_searched=1, excluded_current_session=PrefixId(CALLER_ID)
     )
@@ -135,7 +135,7 @@ def test_search_response_surfaces_excluded():
 
 def test_search_response_omits_marker_when_nothing_excluded():
     other = _session(OTHER_ID)
-    triage = [("foo", [TriageResult(session=other, count=1, first_match_example="foo")])]
+    triage = [("foo", [TriageResult(session=other, count=1, example="foo")])]
     resp = SearchProjectsResponse.from_triage(triage, projects_searched=1)
     assert "excluded_current_session" not in resp.model_dump()
 

@@ -142,7 +142,7 @@ class TestSearchReadsToolOutputs:
             _, hits = results[0]
             assert len(hits) == 1
             assert hits[0].count == 1
-            assert "FAILED" in hits[0].first_match_example
+            assert "FAILED" in hits[0].example
 
     def test_hiding_outputs_suppresses_output_match(self):
         entries = [

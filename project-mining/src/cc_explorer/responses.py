@@ -55,6 +55,7 @@ class SessionSummary(SparseModel):
     harness: Harness = Field(description="Harness that wrote this transcript: claude or codex.")
     project: str | None = Field(default=None, description="Project this session belongs to — pass to the `projects` param to scope other tools to it. Useful when results span projects.")
     date: datetime | None = Field(default=None, description="Timestamp of first message.")
+    last_active: datetime | None = Field(default=None, description="Timestamp of last message.")
     title: str | None = Field(default=None, description="Auto-generated title from first human message.")
     worktree: str | None = Field(
         default=None,
@@ -90,6 +91,7 @@ class SessionSummary(SparseModel):
             harness=s.harness,
             project=s.project_path,
             date=s.first_timestamp,
+            last_active=s.last_timestamp,
             title=s.title,
             worktree=s.worktree,
             messages=s.message_count,
@@ -191,12 +193,12 @@ class SearchHitExample(SparseModel):
     project: str = Field(description="Project the hit lives in — pass to the `projects` param of other tools to scope to it.")
     harness: Harness = Field(description="Harness that wrote the matching transcript.")
     session: PrefixId = Field(description="Session containing the hit.")
-    date: str | None = Field(default=None, description="Session date (YYYY-MM-DD).")
+    date: str | None = Field(default=None, description="When the message shown was sent (YYYY-MM-DD).")
     agent: PrefixId | None = Field(
         default=None,
         description="Subagent body the hit was in, if any. Absent for the main transcript.",
     )
-    excerpt: str = Field(description="Match excerpt centered on the hit.")
+    excerpt: str = Field(description="The session's most recent match, centered on the hit.")
 
 
 class PatternMatch(SparseModel):
@@ -261,12 +263,12 @@ class SearchProjectsResponse(SparseModel):
                     project=r.session.project_path or "",
                     harness=r.session.harness,
                     session=PrefixId(r.session.session_id),
-                    date=format_session_date(r.session.first_timestamp) or None,
+                    date=format_session_date(r.example_at) or None,
                     agent=r.agent_id,
-                    excerpt=r.first_match_example,
+                    excerpt=r.example,
                 )
                 for r in ranked
-                if r.first_match_example
+                if r.example
             ][:MAX_EXAMPLES_PER_PATTERN] or None
 
             matches.append(

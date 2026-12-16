@@ -33,10 +33,10 @@ PROJECT_A = "/home/me/projects/alpha"
 PROJECT_B = "/home/me/projects/beta"
 
 
-def _human(text: str, uuid: str = "11111111-aaaa-bbbb-cccc-dddddddddddd", session_id: str = SESSION_A_ID) -> HumanEntry:
+def _human(text: str, uuid: str = "11111111-aaaa-bbbb-cccc-dddddddddddd", session_id: str = SESSION_A_ID, at: datetime = TS_A) -> HumanEntry:
     return HumanEntry(
         uuid=uuid,
-        timestamp=TS_A,
+        timestamp=at,
         sessionId=session_id,
         type="user",
         message=UserMessageModel(role="user", content=[TextContent(type="text", text=text)]),
@@ -56,7 +56,7 @@ def _session(session_id: str, path: str, ts: datetime, project: str = PROJECT_A)
 
 
 ENTRIES_A = [_human("the comment_count field is broken")]
-ENTRIES_B = [_human("comment_count shows zero for all posts", uuid="22222222-aaaa-bbbb-cccc-dddddddddddd", session_id=SESSION_B_ID)]
+ENTRIES_B = [_human("comment_count shows zero for all posts", uuid="22222222-aaaa-bbbb-cccc-dddddddddddd", session_id=SESSION_B_ID, at=TS_B)]
 
 
 def _patch_entries(mapping):

@@ -203,7 +203,7 @@ def test_triage_lines_matches_triage_multi(tmp_path, role):
 
     def flat(results):
         return [
-            (pat, sorted((r.session.session_id.full, r.count, r.first_match_example,
+            (pat, sorted((r.session.session_id.full, r.count, r.example,
                           r.agent_id.full if r.agent_id else None) for r in rs))
             for pat, rs in results
         ]
