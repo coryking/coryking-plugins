@@ -195,7 +195,9 @@ def test_a_slow_machine_does_not_cost_the_local_results():
     _, [result] = _run([host], ("search_projects", {"patterns": ["x"]}), timeout=0.2)
     assert time.monotonic() - began < 10
     assert result.structured_content["total_hits"] == 4
-    assert "no answer within" in result.structured_content["incomplete_hosts"]["slow"]
+    reason = result.structured_content["incomplete_hosts"]["slow"]
+    assert "no answer within" in reason
+    assert "host='slow'" in reason and "full paths" in reason
 
 
 def test_waiters_share_one_failed_connection_attempt():

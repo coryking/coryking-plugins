@@ -7,7 +7,8 @@
         "exec env UV_CACHE_DIR=\"${TMPDIR:-/tmp}/cc-explorer/uv-cache\" UV_PROJECT_ENVIRONMENT=\"${TMPDIR:-/tmp}/cc-explorer/.venv\" uv run --project . cc-explorer"
       ],
       "cwd": ".",
-      "startup_timeout_sec": 30
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 720
     }
   }
 }

@@ -22,7 +22,7 @@ Configuration (environment):
 * CC_EXPLORER_HOST_HARNESSES: harnesses to include when searching every machine,
   for setups where one harness's history is already synced. Default: all.
 * CC_EXPLORER_HOST_TIMEOUT: seconds a search of every machine may wait for the
-  others before returning without them. Default: 120.
+  others before returning without them. Default: 600. The harness's own tool timeout must be longer.
 * CC_EXPLORER_REMOTE_COMMAND: shell command that starts cc-explorer remotely.
 """
 
@@ -58,8 +58,14 @@ FAN_OUT_TOOLS = frozenset(
 )
 
 CONNECT_TIMEOUT = 45.0  # a first start may have to build the remote environment
-CALL_TIMEOUT = 240.0
-FAN_OUT_TIMEOUT = 120.0
+FAN_OUT_TIMEOUT = 600.0  # common words across all history take minutes
+CALL_TIMEOUT = 630.0  # past the fan-out limit, so that one reports first
+NARROW_ADVICE = (
+    "Narrow it first: pass `projects` as full paths, use rarer words and fewer patterns, "
+    "and run one search at a time. `after` and `before` also help, but `after` skips "
+    "sessions that started earlier, even if they are still active. If it still fails, "
+    "say which machine was not covered."
+)
 RETRY_AFTER = 60.0  # don't make every search wait on a machine that is asleep
 
 # Newest installed plugin copy, from either harness's cache. The copy is run from
@@ -291,7 +297,9 @@ class RemoteHost:
                 break
             except TimeoutError as exc:
                 self._drop(connection)
-                raise HostUnavailable(f"no answer within {CALL_TIMEOUT:.0f}s") from exc
+                raise HostUnavailable(
+                    f"no answer within {CALL_TIMEOUT:.0f}s. {NARROW_ADVICE}"
+                ) from exc
             except Exception as exc:
                 # A sibling call may have closed this connection's stderr already.
                 reason = str(exc) if connection.closed else connection.reason(exc)
@@ -453,8 +461,8 @@ class RemoteHostsMiddleware(Middleware):
         for host_name, call in calls.items():
             if host_name not in finished:
                 incomplete[host_name] = (
-                    f"no answer within {self.fan_out_timeout:.0f}s; narrow the search, "
-                    f"or repeat it with host={host_name!r}"
+                    f"no answer within {self.fan_out_timeout:.0f}s, so its history is missing "
+                    f"here. Repeat with host={host_name!r}. {NARROW_ADVICE}"
                 )
                 continue
             error = call.exception()
