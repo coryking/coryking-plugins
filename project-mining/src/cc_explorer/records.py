@@ -11,7 +11,6 @@ in `remote.ANSWER_TOOL`.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,15 +40,10 @@ class Found(Generic[Records]):
     host: str | None = None
 
 
-def without_chats(projects: Sequence[str] | None, seen: Iterable[str]) -> list[str]:
-    """The requested projects, by path or name, that no chat was recorded in."""
-
-    def normal(path: str) -> str:
-        return os.path.realpath(os.path.expanduser(path))
-
-    paths = set(seen)
-    known = {normal(p) for p in paths} | {Path(p).name for p in paths}
-    return [p for p in projects or [] if p not in known and normal(p) not in known]
+def without_chats(covered: Mapping[str, Sequence[str]], seen: Iterable[str]) -> list[str]:
+    """The requested selectors none of whose projects has a chat recorded in it."""
+    known = set(seen)
+    return [selector for selector, paths in covered.items() if known.isdisjoint(paths)]
 
 
 class ChatMatches(BaseModel):
@@ -66,9 +60,11 @@ class ChatMatches(BaseModel):
 
 
 class SearchRecords(BaseModel):
-    projects: list[str]
+    projects: list[str]  # the ones with chats to search
     without_chats: list[str] = []
-    excluded_current_session: str | None = None
+    # The session asking, when it is to be left out. Only its own machine knows.
+    caller: str | None = None
+    excluded_caller: bool = False
     patterns: dict[str, list[ChatMatches]] = {}
 
     @staticmethod
@@ -95,7 +91,8 @@ class SearchRecords(BaseModel):
                             "example_at": r.example_at,
                             "agent": r.agent_id.full if r.agent_id else None,
                         }
-                        if rank < MAX_EXAMPLES_PER_PATTERN
+                        # One spare, because the caller's own chat may be dropped.
+                        if rank <= MAX_EXAMPLES_PER_PATTERN
                         else {}
                     ),
                 )

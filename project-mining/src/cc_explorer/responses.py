@@ -11,6 +11,7 @@ Conversation text in chats arrays uses pipe-delimited entry line format:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Sequence
@@ -48,6 +49,15 @@ def _note_projects_without_chats(found: Sequence[Found[Any]]) -> None:
             f"No chats were found for project {project!r}, so nothing was searched for it.",
             logged=False,
         )
+
+
+def _first_copy_each(found: Sequence[Found[Any]], held: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
+    """What the machines found by full id, each from the first that has it."""
+    return {
+        full: item.model_copy(update={"host": machine.host})
+        for machine in reversed(found)
+        for full, item in held(machine.records).items()
+    }
 
 
 class SparseModel(BaseModel):
@@ -226,7 +236,11 @@ class SessionListResponse(SparseModel):
             for session in machine.records.sessions:
                 held = best.get(session.identity or "")
                 if held is None or (session.last_active or _LONG_AGO) > (held.last_active or _LONG_AGO):
-                    best[session.identity or ""] = session.model_copy(update={"host": machine.host})
+                    best[session.identity or ""] = session.model_copy(update={
+                        "host": machine.host,
+                        # Only its own machine knows which session is asking.
+                        "is_current": session.is_current or (held.is_current if held else None),
+                    })
         sessions = sorted(best.values(), key=lambda s: s.date or _LONG_AGO, reverse=True)
         return cls(total=len(sessions), sessions=sessions)
 
@@ -295,9 +309,15 @@ class SearchProjectsResponse(SparseModel):
     ) -> SearchProjectsResponse:
         """Total, rank and cut the matches of every machine, once."""
         _note_projects_without_chats(found)
+        caller = next((m.records.caller for m in found if m.records.caller), None)
+        excluded = any(m.records.excluded_caller for m in found)
         matches: list[PatternMatch] = []
         for pattern in dict.fromkeys(p for machine in found for p in machine.records.patterns):
             chats = one_copy_each(found, pattern)
+            if caller:  # another machine may hold a copy of the session asking
+                others = [held for held in chats if held[1].session != caller]
+                excluded |= len(others) < len(chats)
+                chats = others
             if not chats:
                 continue
             # Hottest sessions first; examples capped to bound tokens.
@@ -325,12 +345,11 @@ class SearchProjectsResponse(SparseModel):
                 )
             )
         matches.sort(key=lambda m: m.hits, reverse=True)
-        excluded = next((m.records.excluded_current_session for m in found), None)
         return cls(
             total_hits=sum(m.hits for m in matches),
             projects_searched=len({p for machine in found for p in machine.records.projects}),
             matches=matches,
-            excluded_current_session=PrefixId(excluded) if excluded else None,
+            excluded_current_session=PrefixId(caller) if caller and excluded else None,
         )
 
 
@@ -544,7 +563,7 @@ class GrepSessionResponse(SparseModel):
 class GrepRecords(BaseModel):
     """One machine's matches in the requested sessions, before any size limit."""
 
-    sessions: list[GrepSessionResponse]
+    sessions: dict[str, GrepSessionResponse]  # by full session id
     not_found: list[str]
 
 
@@ -578,13 +597,13 @@ class GrepSessionsResponse(SparseModel):
         missing = found_nowhere([machine.records.not_found for machine in found])
         if len(missing) == len(requested):
             raise NotHere(f"No sessions matched: {', '.join(missing)}")
-        sessions = [
-            session.model_copy(update={"host": machine.host})
-            for machine in found
-            for session in machine.records.sessions
-        ]
-        sessions.sort(key=lambda s: next(i for i, r in enumerate(requested) if r == s.session))
-        return cls(sessions=sessions, not_found=missing or None).bound_excerpts(
+        sessions = _first_copy_each(found, lambda records: records.sessions)
+        order = sorted(
+            sessions, key=lambda full: next(i for i, r in enumerate(requested) if r == full)
+        )
+        return cls(
+            sessions=[sessions[full] for full in order], not_found=missing or None
+        ).bound_excerpts(
             arguments["max_chars"]
         )
 
@@ -822,6 +841,7 @@ class AgentDetailResponse(SparseModel):
     identity: str | None = Field(default=None, description="Full Claude agent accounting identity; use in usage selectors.")
     agent_id: PrefixId = Field(description="Agent identifier.")
     tool_use_id: PrefixId = Field(description="Tool use ID that spawned this agent.")
+    host: str | None = Field(default=None, description="Machine this came from. Absent for the one answering.")
     source: str = Field(
         description="Whether this agent's record is complete and how it relates to the conversation. 'dispatched' — the conversation requested it and its full run is available. 'dispatch_only' — the conversation requested it but no run is available (rejected, never started, or no longer kept), so result/stats/trace will be missing. 'orphan' — it ran with a full record but the conversation didn't request it directly, typically because a workflow spawned it."
     )
@@ -900,10 +920,31 @@ class AgentDetailResponse(SparseModel):
         )
 
 
+class AgentRecords(BaseModel):
+    """The requested agents one machine has."""
+
+    agents: dict[str, AgentDetailResponse]  # by full agent id
+    not_found: list[str]
+
+
 class AgentListResponse(SparseModel):
-    """Multiple agent details (when get_agent_detail receives multiple IDs)."""
+    """Detail for each requested agent."""
 
     agents: list[AgentDetailResponse] = Field(description="Detail for each requested agent.")
+    not_found: list[str] | None = Field(
+        default=None,
+        description="Requested ids that match no agent. When none of them matches, the tool raises an error instead.",
+    )
+
+    @classmethod
+    def combine(
+        cls, found: Sequence[Found[AgentRecords]], arguments: dict[str, Any]
+    ) -> AgentListResponse:
+        missing = found_nowhere([machine.records.not_found for machine in found])
+        agents = _first_copy_each(found, lambda records: records.agents)
+        if not agents:
+            raise NotHere(f"Agent(s) not found: {', '.join(missing)}")
+        return cls(agents=list(agents.values()), not_found=missing or None)
 
 
 # =============================================================================

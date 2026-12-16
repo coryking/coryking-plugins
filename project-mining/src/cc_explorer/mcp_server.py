@@ -48,8 +48,10 @@ from .corpus import (
     Corpus,
     SessionRef,
     discover_projects,
+    projects_by_selector,
     resolve_project,
     resolve_projects,
+    settle_project,
 )
 from .everywhere import Everywhere, HostMiddleware, rendered
 from .failures import narrow_to_error_sessions, survey_failures as run_failure_survey
@@ -84,6 +86,7 @@ from .responses import (
     ActivityTimelineResponse,
     AgentDetailResponse,
     AgentListResponse,
+    AgentRecords,
     AgentToolAudit,
     AgentToolCall,
     BrowseSessionResponse,
@@ -397,32 +400,34 @@ class MissingHistoryMiddleware(Middleware):
         context: MiddlewareContext[CallToolRequestParams],
         call_next: CallNext[CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        with coverage.collect() as notes, collect_parser_diagnostics() as diagnostics:
-            if notes is None:  # a call made by another one, which reports for both
+        with coverage.collect() as missing, collect_parser_diagnostics() as diagnostics:
+            if missing is None:  # a call made by another one, which reports for both
                 return await call_next(context)
             try:
                 result = await call_next(context)
             except ToolError as exc:
                 _note_transcripts(diagnostics)
-                if not notes:
+                if not missing.notes:
                     raise
-                raise type(exc)("\n".join([str(exc), *notes])) from exc
-            _note_transcripts(diagnostics)
-            if not notes:
+                raise type(exc)("\n".join([str(exc), *missing.notes])) from exc
+            _note_transcripts(diagnostics, only_read=missing.settled)
+            if not missing.notes:
                 return result
-            return rendered({"missing_history": list(notes), **(result.structured_content or {})})
+            return rendered(
+                {"missing_history": list(missing.notes), **(result.structured_content or {})}
+            )
 
 
-def _note_transcripts(diagnostics: ParserDiagnostics) -> None:
+def _note_transcripts(diagnostics: ParserDiagnostics, only_read: bool = False) -> None:
     here = socket.gethostname().split(".")[0]
     if damaged := len(diagnostics.damaged):
         coverage.note(
             f"Warning: {damaged} Codex chat(s) on {here} are damaged, so anything in them "
             "after the damage is missing from these results."
         )
-    if unreadable := len(diagnostics.unreadable):
+    if (unreadable := len(diagnostics.unreadable)) and not only_read:
         coverage.note(
-            f"Warning: {unreadable} Codex chat(s) on {here} could not be read, so these "
+            f"Warning: {unreadable} chat(s) on {here} could not be read, so these "
             "results do not include them."
         )
 
@@ -435,6 +440,7 @@ _everywhere = Everywhere(
     [RemoteHost(spec) for spec in configured_hosts()],
     configured_harnesses(),
     configured_timeout(),
+    settle_project,
 )
 # Innermost, so arguments are already repaired when another machine gets them.
 mcp.add_middleware(
@@ -824,7 +830,9 @@ def list_project_sessions(
 ) -> SessionRecords:
     """List sessions and statistics. Defaults to the current project; empty filters return an empty list. agents counts direct dispatches; agents_present includes discovered workflow children. Browsing token estimates are not usage accounting."""
     corpus = Corpus.discover(resolve_projects(projects), harnesses=harnesses)
-    unknown = without_chats(projects, (ref.project_path for ref in corpus.refs))
+    unknown = without_chats(
+        projects_by_selector(projects or []), (ref.project_path for ref in corpus.refs)
+    )
     if after:
         corpus = corpus.written_since(_as_utc(after))
     sessions = promote_refs(corpus.refs)
@@ -878,17 +886,18 @@ def search_projects(
     """Search case-insensitive regex patterns across projects and both harnesses. Defaults to role='all' and excludes the calling session. Returns per-pattern counts and bounded example locators; zero matches is a normal empty result. Follow examples with grep or read_turn."""
     if not patterns:
         raise ToolError("patterns must contain at least one pattern")
-    proj_paths = resolve_projects(projects)
-    corpus = Corpus.discover(proj_paths, harnesses=harnesses)
-    unknown = without_chats(projects, (ref.project_path for ref in corpus.refs))
+    corpus = Corpus.discover(projects, harnesses=harnesses)
+    searched = {ref.project_path for ref in corpus.refs}
+    unknown = without_chats(projects_by_selector(projects or []), searched)
     if after:
         corpus = corpus.written_since(_as_utc(after))
 
     def found(excluded: PrefixId | None = None, results=()) -> SearchRecords:
         return SearchRecords(
-            projects=proj_paths,
+            projects=sorted(searched),
             without_chats=unknown,
-            excluded_current_session=excluded.full if excluded else None,
+            caller=None if include_current_session else _current_session_id(),
+            excluded_caller=excluded is not None,
             patterns=SearchRecords.matches(results),
         )
 
@@ -1138,21 +1147,19 @@ def grep_sessions(
         errors_only=errors_only,
     )
 
-    session_responses: list[GrepSessionResponse] = []
+    session_responses: dict[str, GrepSessionResponse] = {}
     for sess in resolved:  # preserve caller-provided order
         pattern_results = multi_results.get(sess.session_id, [])
         if not any(matches for _, matches, _ in pattern_results):
             continue
-        session_responses.append(
-            GrepSessionResponse.from_pattern_results(
-                session_id=sess.session_id,
-                results=pattern_results,
-                truncate=truncate,
-                hide=hide_set,
-                worktree=sess.worktree,
-                project=sess.project_path,
-                harness=sess.harness,
-            )
+        session_responses[sess.session_id.full] = GrepSessionResponse.from_pattern_results(
+            session_id=sess.session_id,
+            results=pattern_results,
+            truncate=truncate,
+            hide=hide_set,
+            worktree=sess.worktree,
+            project=sess.project_path,
+            harness=sess.harness,
         )
 
     return GrepRecords(sessions=session_responses, not_found=not_found)
@@ -1383,7 +1390,12 @@ def list_session_agents(
     return SessionAgentsResponse.from_session(target, agents)
 
 
-@_everywhere.lookup
+def _agents_not_here(records: AgentRecords, arguments: dict) -> dict | None:
+    wanted = {k: v for k, v in arguments.items() if k != "task_output_dir"}
+    return {**wanted, "agent_ids": records.not_found} if records.not_found else None
+
+
+@_everywhere.gathered(AgentListResponse.combine, still_wanted=_agents_not_here)
 def get_agent_detail(
     agent_ids: Annotated[
         list[str],
@@ -1412,11 +1424,14 @@ def get_agent_detail(
             description="Maximum characters per prompt, result and trace piece. Default 1500; 0 returns full content.",
         ),
     ] = 1500,
-) -> AgentDetailResponse | AgentListResponse:
+) -> AgentRecords:
     """Read Claude child prompts, results and optional chronological tool traces. Use ids from list_session_agents. Availability/source fields distinguish dispatched records from missing or orphaned runs; a recorded launch status alone does not establish completion."""
     if session:
         # Session known → resolve and promote just that session.
-        sessions = [_resolve_session(session, projects)]
+        try:
+            sessions = [_resolve_session(session, projects)]
+        except NotHere:
+            sessions = []
     else:
         # Agent ids only → find the holding session(s) by filename (an agent id
         # matches its transcript's filename under some session's subagents dir)
@@ -1430,12 +1445,10 @@ def get_agent_detail(
             )
         corpus = Corpus.discover(projects).narrow_to_artifact_ids(agent_ids)
         sessions = promote_refs(corpus.refs)
-        if not sessions:
-            raise NotHere(f"Agent(s) not found: {', '.join(agent_ids)}")
 
     output_dir = Path(task_output_dir).expanduser() if task_output_dir else None
 
-    details: list[AgentDetailResponse] = []
+    details: dict[str, AgentDetailResponse] = {}
     not_found: list[str] = []
     for aid in agent_ids:
         found, found_session = _find_agent(sessions, aid)
@@ -1446,25 +1459,16 @@ def get_agent_detail(
         resolve_output_files([found], output_dir)
         entries_map = scan_output_file_stats([found], keep_entries=trace)
 
-        details.append(
-            AgentDetailResponse.from_subagent(
-                found,
-                found_session,
-                trace=trace,
-                no_reasoning=no_reasoning,
-                entries_map=entries_map,
-                truncate=truncate,
-            )
+        details[found.agent_id.full or found.tool_use_id.full] = AgentDetailResponse.from_subagent(
+            found,
+            found_session,
+            trace=trace,
+            no_reasoning=no_reasoning,
+            entries_map=entries_map,
+            truncate=truncate,
         )
 
-    if not details:
-        raise NotHere(f"Agent(s) not found: {', '.join(not_found)}")
-    if not_found:
-        coverage.note(f"Agent(s) not found: {', '.join(not_found)}.", logged=False)
-
-    if len(details) == 1:
-        return details[0]
-    return AgentListResponse(agents=details)
+    return AgentRecords(agents=details, not_found=not_found)
 
 
 def _find_agent(sessions, agent_id: str):

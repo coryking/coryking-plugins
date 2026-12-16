@@ -15,7 +15,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import cc_explorer._claude_paths as paths
-from cc_explorer.corpus import ProjectInfo, discover_projects, resolve_project, resolve_projects
+from cc_explorer.corpus import (
+    ProjectInfo,
+    discover_projects,
+    resolve_project,
+    resolve_projects,
+    settle_project,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -183,12 +189,24 @@ def test_unknown_name_has_absolute_conventional_path_even_when_deleted(tmp_path,
         assert resolve_projects(["unknown"]) == [str(tmp_path / "projects/unknown")]
 
 
-def test_multiple_names_discover_once_and_keep_explicit_relative_paths():
-    with _known("/historical/example") as discover:
-        assert resolve_projects(["example", "./another", ".", "..", "example"]) == [
-            "/historical/example", "./another", ".", "..",
-        ]
+def test_names_are_discovered_once():
+    with _known("/historical/example", "/other") as discover:
+        assert resolve_projects(["example", "other", "example"]) == ["/historical/example", "/other"]
     discover.assert_called_once_with()
+
+
+def test_a_path_means_its_whole_project_wherever_it_is_read(tmp_path, monkeypatch):
+    """Chats are filed under the repository, so a worktree's path must find them."""
+    monkeypatch.chdir(tmp_path)
+    p = _patch_paths(tmp_path, {"/repo/wt": ["/repo/main", "/repo/wt"]})
+    with p[0], p[2]:
+        assert settle_project("/repo/wt") == "/repo/main"
+        assert settle_project("/repo/main/.claude/worktrees/deleted") == "/repo/main"
+        assert settle_project("./sub") == str(tmp_path / "sub")
+        assert settle_project("name") == "name"
+        assert resolve_projects(["/repo/wt", "/repo/main"]) == ["/repo/main"]
+        # Writing a session somewhere needs the directory itself.
+        assert resolve_project("/repo/wt") == "/repo/wt"
 
 
 def test_a_search_by_name_finds_a_synced_worktree_whose_directory_is_not_here(tmp_path):

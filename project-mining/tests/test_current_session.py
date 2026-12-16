@@ -127,7 +127,7 @@ def test_search_response_surfaces_excluded():
     other = _session(OTHER_ID)
     triage = [("foo", [TriageResult(session=other, count=3, example="foo bar")])]
     resp = SearchProjectsResponse.combine([Found(SearchRecords(
-        projects=["/p"], patterns=SearchRecords.matches(triage), excluded_current_session=CALLER_ID,
+        projects=["/p"], patterns=SearchRecords.matches(triage), caller=CALLER_ID, excluded_caller=True,
     ))], {})
     assert resp.excluded_current_session == PrefixId(CALLER_ID)
     # serializes to the short form

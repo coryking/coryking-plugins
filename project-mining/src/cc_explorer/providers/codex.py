@@ -178,13 +178,13 @@ class CodexProvider:
                 history_start_ordinal=payload.get("subagent_history_start_ordinal"),
                 payload=payload,
             )
-        except RolloutDamaged:
-            report_damaged(path)
-            return None
         except FileNotFoundError:
             return None  # deleted since it was listed
-        except (OSError, ValueError, LookupError, AttributeError, TypeError):
-            if line.endswith(b"\n") or not path.suffix == ".jsonl":
+        except OSError:  # including damage before the header ends
+            report_unreadable(path)
+            return None
+        except (ValueError, LookupError, AttributeError, TypeError):
+            if line.endswith(b"\n"):
                 report_unreadable(path)
             return None  # otherwise its first line is still being written
 

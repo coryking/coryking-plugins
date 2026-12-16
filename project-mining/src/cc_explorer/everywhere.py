@@ -21,6 +21,7 @@ import copy
 import functools
 import inspect
 import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, get_type_hints
@@ -30,10 +31,10 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ListToolsRequest
-from pydantic import BaseModel, validate_call
+from pydantic import BaseModel, ValidationError, validate_call
 
 from . import coverage, logs
-from .records import Found, plain
+from .records import Found, found_nowhere, plain
 from .remote import ANSWER_TOOL, FAN_OUT_TIMEOUT, LOCAL, HostUnavailable, RemoteHost, _hostname
 from .resolve import NotHere
 
@@ -68,11 +69,13 @@ class Everywhere:
         hosts: Sequence[RemoteHost] = (),
         harnesses: Sequence[str] | None = None,
         timeout: float = FAN_OUT_TIMEOUT,
+        settle: Callable[[str], str] = lambda project: project,
     ) -> None:
         self._mcp = mcp
         self.hosts = {host.name: host for host in hosts}
         self.harnesses = harnesses  # the ones another machine can add chats from
         self._timeout = timeout
+        self._settle = settle  # makes a project selector mean the same everywhere
         self._gather: dict[str, Callable[..., BaseModel]] = {}
 
     async def close(self) -> None:
@@ -91,45 +94,67 @@ class Everywhere:
         kind = f"{harnesses[0].title()} chats" if harnesses and len(harnesses) == 1 else "chats"
         return f"{kind} from {host}"
 
+    def settled(self, arguments: Arguments) -> Arguments:
+        """Arguments whose projects do not depend on where they are read."""
+        projects = arguments.get("projects")
+        if not projects:
+            return arguments
+        return {**arguments, "projects": list(dict.fromkeys(map(self._settle, projects)))}
+
     async def ask(
-        self, tool: str, arguments: Arguments, consequence: Callable[[str], str]
-    ) -> dict[str, Arguments]:
-        """Every other machine's answer. One that has none is reported as missing."""
+        self,
+        tool: str,
+        arguments: Arguments,
+        enough: Callable[[Arguments], bool] = lambda answer: False,
+    ) -> tuple[dict[str, Arguments], dict[str, str]]:
+        """Every other machine's answer, and why each of the rest has none.
+
+        Stops waiting at the first answer that is `enough`.
+        """
         calls = {
-            name: asyncio.create_task(host.answer(tool, arguments))
+            asyncio.create_task(host.answer(tool, arguments)): name
             for name, host in self.hosts.items()
         }
-        if not calls:
-            return {}
-        try:
-            # A slow machine must not cost the results of the others.
-            await asyncio.wait(calls.values(), timeout=self._timeout)
-        finally:
-            finished = {name for name, call in calls.items() if call.done()}
-            for call in calls.values():
-                call.cancel()  # no effect on finished calls
-
         answers: dict[str, Arguments] = {}
-        for name, call in calls.items():
-            problem = None
-            if name not in finished:
-                logs.warning(
-                    "another machine was still searching at the time limit",
-                    host=name, tool=tool, seconds=self._timeout,
+        problems: dict[str, str] = {}
+        waiting = set(calls)
+        deadline = time.monotonic() + self._timeout
+        try:
+            while waiting and not any(map(enough, answers.values())):
+                done, waiting = await asyncio.wait(
+                    waiting,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                problem = f"did not finish within {self._timeout:.0f} seconds"
-            elif isinstance(error := call.exception(), HostUnavailable):
-                problem = str(error)
-            elif error is not None:
-                if not isinstance(error, ToolError):  # that one is logged where it arrived
-                    logs.error("asking another machine failed unexpectedly", error, host=name)
-                problem = "could not complete the request"
-            if problem:
-                coverage.note(f"Warning: {name} {problem}, so {consequence(name)}.")
+                if not done:
+                    break  # a slow machine must not cost the results of the others
+                for call in done:
+                    name, error = calls[call], call.exception()
+                    if error is None:
+                        answers[name] = call.result()
+                    elif isinstance(error, HostUnavailable):
+                        problems[name] = str(error)
+                    else:
+                        if not isinstance(error, ToolError):  # logged where it arrived
+                            logs.error("asking another machine failed unexpectedly", error, host=name)
+                        problems[name] = "could not complete the request"
             else:
-                answers[name] = call.result()
-                coverage.carry(answers[name].get("missing_history", []))
-        return answers
+                return answers, problems
+        finally:
+            for call in waiting:
+                call.cancel()
+        for call in waiting:
+            logs.warning(
+                "another machine was still searching at the time limit",
+                host=calls[call], tool=tool, seconds=self._timeout,
+            )
+            problems[calls[call]] = f"did not finish within {self._timeout:.0f} seconds"
+        return answers, problems
+
+    @staticmethod
+    def _note_unchecked(problems: Mapping[str, str]) -> None:
+        for host, problem in problems.items():
+            coverage.note(f"Warning: {host} {problem}, so chats on {host} were not checked.")
 
     async def ask_one(self, host: str, tool: str, arguments: Arguments) -> Arguments:
         """The answer of a machine the caller named, whose failure is the result."""
@@ -152,9 +177,10 @@ class Everywhere:
     ) -> Callable[[Callable[..., BaseModel]], Callable[..., Any]]:
         """Register a tool whose function gathers one machine's records.
 
-        `prepare` settles arguments that mean something only on this machine.
-        `still_wanted` turns asking everyone at once into asking afterwards, for
-        what this machine did not have: it returns the arguments for that, or None.
+        `prepare` fills in defaults that mean something only on this machine.
+        `still_wanted` is for tools given ids. Instead of asking everyone at once,
+        they ask for what this machine did not have: it returns the arguments for
+        that, or None. Their records list what is `not_found`.
 
         The decorated name stays callable, as the whole tool on this machine alone.
         """
@@ -166,47 +192,65 @@ class Everywhere:
             name = gather.__name__
             self._gather[name] = validate_call(gather)
 
-            async def tool(**arguments: Any) -> ToolResult:
-                arguments = prepare(arguments)
+            async def others(wanted: Arguments) -> tuple[list[Found[Any]], dict[str, str]]:
+                answers, problems = await self.ask(name, plain(wanted))
+                found = []
+                for host, answer in answers.items():
+                    try:
+                        records = records_type.model_validate(answer["records"])
+                    except (KeyError, ValidationError) as exc:
+                        logs.error("another machine's records did not parse", exc, host=host)
+                        problems[host] = "runs a different version of cc-explorer"
+                        continue
+                    coverage.carry(answer.get("missing_history", []))
+                    found.append(Found(records, host))
+                return found, problems
+
+            async def search(arguments: Arguments) -> list[Found[Any]]:
                 asked = arguments.get("harnesses")
-
-                async def others(wanted: Arguments) -> list[Found[Any]]:
-                    harnesses = self.other_harnesses(asked)
-                    if harnesses == [] and still_wanted is None:
-                        return []  # they hold nothing this search asked for
-                    if still_wanted is None:
-                        wanted = {**wanted, "harnesses": harnesses}
-                    answers = await self.ask(
-                        name,
-                        plain(wanted),
-                        lambda host: f"these results do not include {self.missing_from(host, asked)}"
-                        if still_wanted is None
-                        else f"chats on {host} were not checked",
+                harnesses = self.other_harnesses(asked)
+                if harnesses == []:  # the others hold nothing this search asked for
+                    return [Found(await asyncio.to_thread(gather, **arguments))]
+                asking = asyncio.create_task(others({**arguments, "harnesses": harnesses}))
+                try:
+                    here = Found(await asyncio.to_thread(gather, **arguments))
+                    found, problems = await asking
+                finally:
+                    asking.cancel()  # no effect once finished
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asking
+                for host, problem in problems.items():
+                    coverage.note(
+                        f"Warning: {host} {problem}, so these results do not include "
+                        f"{self.missing_from(host, asked)}."
                     )
-                    return [
-                        Found(records_type.model_validate(answer["records"]), host)
-                        for host, answer in answers.items()
-                    ]
+                return [here, *found]
 
+            async def fetch(arguments: Arguments) -> list[Found[Any]]:
+                assert still_wanted
+                found = [Found(await asyncio.to_thread(gather, **arguments))]
+                if wanted := still_wanted(found[0].records, arguments):
+                    elsewhere, problems = await others(wanted)
+                    found += elsewhere
+                    if still_missing(found):
+                        self._note_unchecked(problems)
+                return found
+
+            def still_missing(found: Sequence[Found[Any]]) -> list[str]:
+                return found_nowhere([machine.records.not_found for machine in found])
+
+            async def tool(**arguments: Any) -> ToolResult:
+                arguments = self.settled(prepare(arguments))
                 host = _requested.get()
                 if host not in (None, LOCAL):
                     answer = await self.ask_one(host, name, plain(arguments))
                     found = [Found(records_type.model_validate(answer["records"]), host)]
                 elif host == LOCAL or not self.hosts:
                     found = [Found(await asyncio.to_thread(gather, **arguments))]
-                elif still_wanted is None:
-                    asking = asyncio.create_task(others(arguments))
-                    try:
-                        here = Found(await asyncio.to_thread(gather, **arguments))
-                        found = [here, *await asking]
-                    finally:
-                        asking.cancel()  # no effect once finished
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await asking
                 else:
-                    here = Found(await asyncio.to_thread(gather, **arguments))
-                    wanted = still_wanted(here.records, arguments)
-                    found = [here, *(await others(wanted) if wanted else [])]
+                    found = await (fetch if still_wanted else search)(arguments)
+                if still_wanted and not still_missing(found):
+                    coverage.settled()
                 return rendered(combine(found, arguments).model_dump(mode="json"))
 
             self._register(tool, gather, response_type)
@@ -215,7 +259,7 @@ class Everywhere:
             def here_only(*args: Any, **kwargs: Any) -> BaseModel:
                 bound = signature.bind(*args, **kwargs)
                 bound.apply_defaults()
-                arguments = prepare(dict(bound.arguments))
+                arguments = self.settled(prepare(dict(bound.arguments)))
                 return combine([Found(gather(**arguments))], arguments)
 
             return here_only
@@ -227,10 +271,12 @@ class Everywhere:
         name = read.__name__
 
         async def tool(**arguments: Any) -> ToolResult:
+            arguments = self.settled(arguments)
             host = _requested.get()
             elsewhere = plain({k: v for k, v in arguments.items() if k != "task_output_dir"})
             if host not in (None, LOCAL):
                 answer = await self.ask_one(host, name, elsewhere)
+                coverage.settled()
                 return rendered({"host": host, **answer["result"]})
             here = asyncio.create_task(asyncio.to_thread(read, **arguments))
             here.add_done_callback(lambda t: t.cancelled() or t.exception())  # may go unused
@@ -238,8 +284,11 @@ class Everywhere:
                 await asyncio.wait({here}, timeout=HEAD_START)
                 if not here.done() or isinstance(here.exception(), NotHere):
                     if answer := await self._found_elsewhere(name, elsewhere, here):
+                        coverage.settled()
                         return rendered(answer)
-            return rendered((await here).model_dump(mode="json"))
+            response = await here
+            coverage.settled()
+            return rendered(response.model_dump(mode="json"))
 
         self._register(tool, read, inspect.signature(read).return_annotation)
         return read
@@ -249,24 +298,25 @@ class Everywhere:
     ) -> Arguments | None:
         """Another machine's result, unless this one finds the chat first."""
 
-        async def ask() -> Arguments | None:
-            answers = await self.ask(
-                tool, arguments, lambda host: f"chats on {host} were not checked"
-            )
-            return next(
-                ({"host": host, **a["result"]} for host, a in answers.items() if "result" in a),
-                None,
-            )
-
-        asking = asyncio.create_task(ask())
+        asking = asyncio.create_task(
+            self.ask(tool, arguments, enough=lambda answer: "result" in answer)
+        )
         try:
             if not here.done():
                 await asyncio.wait({here, asking}, return_when=asyncio.FIRST_COMPLETED)
             if here.done() and not isinstance(here.exception(), NotHere):
                 return None
-            return await asking
+            answers, problems = await asking
         finally:
             asking.cancel()  # no effect once finished
+        for host, answer in answers.items():
+            if "result" in answer:
+                coverage.carry(answer.get("missing_history", []))
+                return {"host": host, **answer["result"]}
+        for answer in answers.values():
+            coverage.carry(answer.get("missing_history", []))
+        self._note_unchecked(problems)
+        return None
 
     def _register(
         self, tool: Callable[..., Any], described: Callable[..., Any], returns: Any
@@ -372,15 +422,13 @@ class HostMiddleware(Middleware):
                 raise ToolError(f"{name} changes files, so it only runs on this machine; drop `host`.")
         what, readable = self._one_machine.get(name, (None, None))
         if what and host not in (None, LOCAL):
-            answer = await self._everywhere.ask_one(host, name, plain(arguments))
+            arguments = plain(self._everywhere.settled(arguments))
+            answer = await self._everywhere.ask_one(host, name, arguments)
             return rendered({"host": host, **answer["result"]})
-        token = _requested.set(host)
-        try:
-            result = await call_next(context)
-        finally:
-            _requested.reset(token)
-        asked = arguments.get("harnesses") or readable
-        if what and host is None and self._everywhere.other_harnesses(asked) != []:
+        def note_one_machine() -> None:
+            asked = arguments.get("harnesses") or readable
+            if not what or host is not None or self._everywhere.other_harnesses(asked) == []:
+                return
             for other in self._everywhere.hosts:
                 coverage.note(
                     f"Warning: {what} covers only {_hostname()} and does not include "
@@ -388,6 +436,17 @@ class HostMiddleware(Middleware):
                     f"Pass host={other!r} for that machine's own.",
                     logged=False,
                 )
+
+        token = _requested.set(host)
+        try:
+            result = await call_next(context)
+        except ToolError:
+            note_one_machine()  # "nothing was found" can be an error
+            raise
+        finally:
+            _requested.reset(token)
+        if not arguments.get("sessions"):  # named ones were found, so nothing is missing
+            note_one_machine()
         return result
 
     def _resolve(self, requested: Any) -> str | None:

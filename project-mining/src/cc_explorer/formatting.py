@@ -218,4 +218,5 @@ def render_trace(
 
 def matches_id(sa: SubagentInfo, prefix: str) -> bool:
     """Check if a subagent matches an agent_id or tool_use_id prefix."""
-    return sa.agent_id == prefix or sa.tool_use_id == prefix
+    # An empty id is a prefix of everything, so one that was never recorded must not match.
+    return any(known and known == prefix for known in (sa.agent_id, sa.tool_use_id))

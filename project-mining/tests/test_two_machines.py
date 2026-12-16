@@ -1,7 +1,7 @@
 """Two complete servers with separate histories, joined by a stand-in for ssh.
 
-`here` is the machine being asked; it knows `there`, and sometimes a machine that
-cannot be reached. Each has its own home directory, so nothing is mocked between
+`here` is the machine being asked; it knows `there`, and sometimes `copy`, which has
+the same history as `there`, or a machine that cannot be reached. Each has its own home directory, so nothing is mocked between
 the tool call and the transcripts on either side.
 """
 
@@ -20,6 +20,11 @@ from fastmcp.client.transports import StdioTransport
 from pydantic import BaseModel
 
 from cc_explorer import everywhere as everywhere_module
+from cc_explorer import coverage
+from cc_explorer.corpus import settle_project
+from cc_explorer.records import SearchRecords
+from cc_explorer.resolve import NotHere
+from cc_explorer.responses import SearchProjectsResponse
 
 PROJECT = "/work/example"
 CLONE = "/elsewhere/example"
@@ -70,6 +75,15 @@ def _codex(home: Path, session: str, texts: dict[int, str], cwd: str = PROJECT) 
     return path
 
 
+def _agent(home: Path, agent: str, text: str) -> None:
+    folder = home / ".claude/projects" / PROJECT.replace("/", "-") / BOTH / "subagents"
+    _write(folder / f"agent-{agent}.jsonl", [{
+        "type": "user", "uuid": f"{agent[:8]:0<8}-1111-4222-8333-444444444444", "agentId": agent,
+        "isSidechain": True, "sessionId": BOTH, "cwd": PROJECT, "timestamp": _at(5),
+        "message": {"role": "user", "content": text},
+    }], 5)
+
+
 class Machines:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -86,7 +100,7 @@ class Machines:
         ssh.write_text(
             '#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\n'
             'case "$1" in\n'
-            f'  there) unset XDG_STATE_HOME; export HOME={self.there} CC_EXPLORER_REMOTE=1;;\n'
+            f'  there|copy) unset XDG_STATE_HOME; export HOME={self.there} CC_EXPLORER_REMOTE=1;;\n'
             '  old) exec ' + sys.executable + f' {root}/old.py;;\n'
             '  *) echo "ssh: connect to host $1: No route to host" >&2; exit 255;;\nesac\n'
             'exec sh -c "$2"\n'
@@ -313,7 +327,7 @@ def test_unreadable_history_on_another_machine_is_reported(machines):
         ("search_projects", {"patterns": ["needle"], "harnesses": ["claude"]}),
     )
     [warning] = found["missing_history"]
-    assert "1 Codex chat(s) on" in warning and "could not be read" in warning
+    assert "1 chat(s) on" in warning and "could not be read" in warning
     assert found["total_hits"] == 7
     assert good["total_hits"] == 2 and "missing_history" not in good
 
@@ -357,7 +371,8 @@ def test_arguments_are_settled_where_the_call_was_made(machines):
         ("list_project_sessions", {}),
     )
     assert {e["session"] for e in dated["matches"][0]["examples"]} == {THERE, THERE_CLONE}
-    assert current["total"] == 0 and str(Path.cwd()) in current["missing_history"][0]
+    assert current["total"] == 0
+    assert settle_project(str(Path.cwd())) in current["missing_history"][0]
 
 
 def test_a_bad_call_is_one_plain_error(machines):
@@ -381,3 +396,145 @@ def test_each_machine_logs_its_own_part_and_no_search_terms(machines):
     assert '"tool": "answer_1"' in there
     for log in (here, there):
         assert log and "needle" not in log and "unclosed" not in log
+
+
+def test_agents_are_read_wherever_they_are(machines):
+    here, there = "a1111111111111111", "a2222222222222222"
+    _agent(machines.here, here, "a task here")
+    _agent(machines.there, there, "a task there")
+    [one, both, none] = machines.call(
+        ("get_agent_detail", {"agent_ids": [here]}),
+        ("get_agent_detail", {"agent_ids": [here, there, "a3333333333"], "session": BOTH}),
+        ("get_agent_detail", {"agent_ids": ["a3333333333"]}),
+    )
+    assert [a["agent_id"] for a in one["agents"]] == [here[:8]]
+    assert "not_found" not in one and "missing_history" not in one
+    assert {(a["agent_id"], a.get("host")) for a in both["agents"]} == {
+        (here[:8], None), (there[:8], "there"),
+    }
+    assert both["not_found"] == ["a3333333333"]
+    assert none == "Agent(s) not found: a3333333333"
+
+
+def test_a_chat_two_other_machines_hold_is_returned_once(machines):
+    [grep, found, read] = machines.call(
+        ("grep_sessions", {"sessions": [THERE], "patterns": ["needle"]}),
+        ("search_projects", {"patterns": ["needle"]}),
+        ("browse_session", {"session": THERE}),
+        hosts="there,copy",
+    )
+    [session] = grep["sessions"]
+    assert (session["session"], session["host"], session["patterns"][0]["hits"]) == (THERE, "there", 3)
+    assert found["total_hits"] == 7
+    assert read["host"] in ("there", "copy")
+
+
+def test_the_session_asking_is_left_out_on_every_machine(machines):
+    claude = {"patterns": ["needle"], "harnesses": ["claude"]}
+    [left_out, kept, listed] = machines.call(
+        ("search_projects", claude),
+        ("search_projects", {**claude, "include_current_session": True}),
+        ("list_project_sessions", {"projects": [PROJECT], "min_messages": 1, "harnesses": ["claude"]}),
+        harnesses="", CLAUDE_CODE_SESSION_ID=BOTH,
+    )
+    assert left_out["total_hits"] == 0 and left_out["excluded_current_session"] == BOTH[:8]
+    assert kept["total_hits"] == 2 and "excluded_current_session" not in kept
+    assert [s["is_current"] for s in listed["sessions"]] == [True]
+
+
+def test_a_worktree_path_finds_the_projects_codex_chats(machines):
+    worktree = f"{PROJECT}/.claude/worktrees/gone"
+    _codex(machines.there, GONE, {8: "a needle in a worktree"}, cwd=worktree)
+    [by_worktree, by_both] = machines.call(
+        ("search_projects", {"patterns": ["needle"], "projects": [worktree]}),
+        ("search_projects", {"patterns": ["needle"], "projects": [PROJECT, worktree]}),
+    )
+    for found in (by_worktree, by_both):
+        assert found["total_hits"] == 7 and found["projects_searched"] == 1
+        assert "missing_history" not in found
+
+
+def test_projects_searched_counts_projects_that_have_chats(machines):
+    _codex(machines.there, GONE, {8: "a needle"}, cwd="/work/only-there")
+    [known, unknown] = machines.call(
+        ("search_projects", {"patterns": ["needle"], "projects": ["only-there"]}),
+        ("search_projects", {"patterns": ["needle"], "projects": ["nowhere"]}),
+    )
+    assert (known["projects_searched"], known["total_hits"]) == (1, 1)
+    assert unknown["projects_searched"] == 0 and "nowhere" in unknown["missing_history"][0]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open anything")
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_chat_that_will_not_open_is_reported_unless_it_was_not_needed(machines, harness):
+    if harness == "codex":
+        _codex(machines.here, GONE, {9: "lost needle"}).chmod(0)
+    else:
+        other = "dddddddd-1111-4222-8333-444444444444"
+        _claude(machines.here, other, {9: "lost needle"})
+        next(machines.here.rglob(f"{other}.jsonl")).chmod(0)
+    [found, read] = machines.call(
+        ("search_projects", {"patterns": ["needle"]}), ("browse_session", {"session": HERE}),
+    )
+    assert found["total_hits"] == 7
+    assert "1 chat(s) on" in found["missing_history"][0]
+    assert "missing_history" not in read  # the chat asked for was read in full
+
+
+def test_an_error_from_a_one_machine_report_says_what_it_did_not_cover(machines):
+    [usage, survey] = machines.call(
+        ("get_usage_report", {"sessions": [f"codex:{THERE}"]}), ("survey_failures", {}),
+        harnesses="",
+    )
+    assert "covers only" in usage and "Pass host='there'" in usage
+    [named] = machines.call(("get_usage_report", {"sessions": [f"codex:{HERE}"]}))
+    assert "missing_history" not in named
+    assert "No failed tool calls found" in survey and "does not include Claude chats from there" in survey
+
+
+def _stand_ins(monkeypatch, *hosts, **settings):
+    class Stand:
+        def __init__(self, name, seconds, answer):
+            self.name, self._seconds, self._answer = name, seconds, answer
+
+        async def answer(self, tool, arguments):
+            await asyncio.sleep(self._seconds)
+            return self._answer
+
+    server = FastMCP("here")
+    return server, everywhere_module.Everywhere(server, [Stand(*h) for h in hosts], **settings)
+
+
+def _ask(server, tool, arguments):
+    async def go():
+        async with Client(server) as client:
+            return (await client.call_tool(tool, arguments)).structured_content
+
+    with coverage.collect() as missing:
+        return asyncio.run(go()), list(missing.notes)
+
+
+def test_the_first_machine_with_the_chat_ends_the_wait(monkeypatch):
+    server, everywhere = _stand_ins(
+        monkeypatch, ("quick", 0.05, {"result": {"from": "quick"}}), ("slow", 30, {}),
+    )
+
+    @everywhere.lookup
+    def read_turn(turn: str) -> BaseModel:
+        raise NotHere("not here")
+
+    began = time.monotonic()
+    result, _ = _ask(server, "read_turn", {"turn": "t"})
+    assert result == {"host": "quick", "from": "quick"}
+    assert time.monotonic() - began < 5
+
+
+def test_records_that_do_not_parse_cost_only_their_machine(monkeypatch):
+    server, everywhere = _stand_ins(monkeypatch, ("odd", 0, {"records": {"projects": "nonsense"}}))
+
+    @everywhere.gathered(SearchProjectsResponse.combine)
+    def search_projects(patterns: list[str], harnesses: list[str] | None = None) -> SearchRecords:
+        return SearchRecords(projects=["/p"])
+
+    result, _ = _ask(server, "search_projects", {"patterns": ["x"]})
+    assert result["projects_searched"] == 1

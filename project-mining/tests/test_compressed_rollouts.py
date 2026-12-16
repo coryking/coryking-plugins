@@ -304,8 +304,9 @@ def test_an_undecodable_rollout_is_reported_not_silently_absent(home, data) -> N
     path = _compress(_path(home, OTHER), data)
     with pytest.raises(RolloutDamaged), open_rollout(path) as stream:
         stream.read()
-    assert _says_damaged(_call("search_projects", patterns=["green"]))
-    with pytest.raises(ToolError, match="1 Codex chat.s. on .* damaged"):
+    [sentence] = _call("search_projects", patterns=["green"])["missing_history"]
+    assert "1 chat(s) on" in sentence and "could not be read" in sentence
+    with pytest.raises(ToolError, match="could not be read"):
         _call("grep_session", session=OTHER, patterns=["green"])
     _, coverage = snapshot(path, home)
     assert "compressed_source_damaged" in coverage.reasons
