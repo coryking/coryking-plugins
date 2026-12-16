@@ -1,5 +1,6 @@
 """Shared test fixtures."""
 
+import logging
 import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -28,6 +29,33 @@ def _no_live_session_registry(monkeypatch):
     would otherwise override the env vars tests set.
     """
     monkeypatch.setattr("cc_explorer.mcp_server.live_owner", lambda: None)
+
+
+@pytest.fixture
+def logged():
+    """Every event cc-explorer logs during the test, as dicts of its fields."""
+
+    class Events(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def emit(self, record):
+            self.seen.append(
+                {"level": record.levelname.lower(), "msg": record.getMessage(), **record.fields}
+            )
+
+        def take(self):
+            seen, self.seen = self.seen, []
+            return seen
+
+    logger = logging.getLogger("cc_explorer")
+    events, level = Events(), logger.level
+    logger.addHandler(events)
+    logger.setLevel(logging.INFO)
+    yield events
+    logger.removeHandler(events)
+    logger.setLevel(level)
 
 
 @pytest.fixture

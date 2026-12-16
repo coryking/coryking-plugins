@@ -256,12 +256,11 @@ def test_unsafe_pattern_forces_scan_all(tmp_path):
     assert corpus.candidate_refs([r"alpha\s+beta"]) == [ref_a, ref_b]
 
 
-def test_scanner_failure_forces_scan_all(tmp_path, monkeypatch, capsys):
+def test_scanner_failure_forces_scan_all(tmp_path, monkeypatch, logged):
     """A scanner that raises at runtime (not just an unsafe pattern) must also
     fall back to scan-all — under-selecting here would silently drop a true
-    hit, not just miss an optimization. The failure is also noted on stderr
-    (stdout is the stdio MCP channel) so a real prefilter breakage is visible
-    rather than indistinguishable from an empty-corpus no-op."""
+    hit, not just miss an optimization. The failure is also logged, so a real
+    prefilter breakage is visible rather than indistinguishable from an empty-corpus no-op."""
     enc = tmp_path / "enc"
     ref_a = _write_session(enc, SID_A, [_entry("alpha")])
     ref_b = _write_session(enc, SID_B, [_entry("beta", session=SID_B)])
@@ -274,9 +273,9 @@ def test_scanner_failure_forces_scan_all(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(corpus_mod, "make_scanner", lambda: BoomScanner())
 
     assert corpus.candidate_refs(["alpha"]) == [ref_a, ref_b]
-    err = capsys.readouterr().err
-    assert "prefilter failed" in err
-    assert "simulated scanner crash" in err
+    [event] = logged.take()
+    assert "prefilter failed" in event["msg"]
+    assert event["reason"] == "simulated scanner crash"
 
 
 def test_mixed_safe_and_unsafe_patterns_scan_all(tmp_path):

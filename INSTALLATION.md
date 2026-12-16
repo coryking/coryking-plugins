@@ -48,6 +48,28 @@ CC_EXPLORER_HOSTS=laptop=my-ssh-alias,workstation
 
 Name each entry after the computer's hostname, adding `=ssh-alias` when SSH knows it by another name. A computer skips its own entry, so the same list works everywhere. SSH must connect without a prompt. If one harness's history already syncs between your computers, set `CC_EXPLORER_HOST_HARNESSES` to the other (for example `codex`) to avoid duplicate hits. `CC_EXPLORER_REMOTE_COMMAND` overrides how cc-explorer is started on the other end, and `CC_EXPLORER_HOST_TIMEOUT` (default 600 seconds) limits how long a search waits for other computers. If you configure the server yourself in Codex, set its `tool_timeout_sec` higher than that; Codex gives up after 300 seconds by default.
 
+cc-explorer logs warnings, failures and how long each call took to `cc-explorer.log`, in `~/.local/state/cc-explorer/log/` on Linux and `~/Library/Logs/cc-explorer/` on macOS. The log leaves out search terms and conversation text. When another computer could not be searched, this is where SSH's own error is. cc-explorer never trims the file, so it keeps growing unless the system rotates it. Replace `YOU` in one of these and install it as root:
+
+```text
+# Linux: /etc/logrotate.d/cc-explorer
+/home/YOU/.local/state/cc-explorer/log/cc-explorer.log {
+    su YOU YOU
+    weekly
+    maxsize 10M
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 YOU YOU
+}
+```
+
+```text
+# macOS: /etc/newsyslog.d/cc-explorer.conf
+/Users/YOU/Library/Logs/cc-explorer/cc-explorer.log  YOU:staff  600  8  10240  168  BJN
+```
+
 Start with a concrete history question from the [README examples](README.md#read-your-agent-history).
 
 After installation, skills become available in a new chat or session. If tools are unavailable, check that the plugin is installed and enabled, that any required runtime is available, and that you started a new session. Optional session interviews additionally require a compatible resume operation; ordinary history search does not. See the bundled [conversation-copy guide](project-mining/skills/cc-explorer/references/conversation-copies.md).

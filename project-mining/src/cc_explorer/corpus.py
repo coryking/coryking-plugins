@@ -25,7 +25,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -36,6 +35,7 @@ from typing import Optional, Protocol, Sequence
 
 import orjson
 
+from . import logs
 from ._project_visibility import is_hidden_path
 from .parser import report_damaged
 from .providers import Harness, parse_harnesses, providers_for
@@ -493,6 +493,7 @@ class Corpus:
         Raises ScannerError when the scan can't be trusted — the caller decides
         whether to fall back to everything.
         """
+        logs.count_chats(len(self.refs))
         ref_files: list[tuple[SessionRef, list[Path]]] = []
         files: list[Path] = []
         for ref in self.refs:
@@ -524,6 +525,7 @@ class Corpus:
         """
         if not patterns or not all(rg_safe(p) for p in patterns):
             return None
+        logs.count_chats(len(self.refs))
         rg = _rg_path()
         if rg is None:
             return None
@@ -532,10 +534,7 @@ class Corpus:
         try:
             hits = RgScanner(rg).lines_with_match(patterns, files)
         except ScannerError as e:
-            print(
-                f"[cc-explorer corpus] line prefilter failed ({e}); falling back",
-                file=sys.stderr,
-            )
+            logs.warning("line prefilter failed; reading whole files", reason=str(e))
             return None
         return [
             (ref, matched)
@@ -560,11 +559,7 @@ class Corpus:
         try:
             return [ref for ref, _ in self.matching_files(patterns)]
         except ScannerError as e:
-            # stderr, never stdout — stdout is the stdio MCP protocol channel.
-            print(
-                f"[cc-explorer corpus] prefilter failed ({e}); falling back to full scan",
-                file=sys.stderr,
-            )
+            logs.warning("prefilter failed; reading every transcript", reason=str(e))
             return list(self.refs)
 
 
@@ -575,7 +570,11 @@ class Corpus:
 
 class ScannerError(Exception):
     """A scanner could not produce a trustworthy candidate set — callers fall
-    back to scan-all (memory-safe now that the parse cache is bounded)."""
+    back to scan-all (memory-safe now that the parse cache is bounded).
+
+    The message is logged, so it must not quote the patterns: rg's own error
+    text and a subprocess timeout both do.
+    """
 
 
 class Scanner(Protocol):
@@ -714,12 +713,12 @@ class RgScanner:
                     errors="replace",
                     timeout=300,
                 )
-            except (OSError, subprocess.SubprocessError) as e:
+            except OSError as e:
                 raise ScannerError(str(e))
+            except subprocess.SubprocessError as e:
+                raise ScannerError(f"rg failed: {type(e).__name__}")
             if proc.returncode not in (0, 1):
-                raise ScannerError(
-                    f"rg exited {proc.returncode}: {proc.stderr.strip()[:500]}"
-                )
+                raise ScannerError(f"rg exited {proc.returncode}")
             out.extend(proc.stdout.splitlines())
 
         batch: list[str] = []
@@ -762,12 +761,9 @@ class RgScanner:
                     rg.kill()
                     raise
                 finally:
-                    _, stderr = rg.communicate()
+                    rg.communicate()
                 if rg.returncode not in (0, 1):
-                    raise ScannerError(
-                        f"rg exited {rg.returncode}: "
-                        f"{stderr.decode(errors='replace').strip()[:500]}"
-                    )
+                    raise ScannerError(f"rg exited {rg.returncode}")
                 found.seek(0)
                 return found.read().decode(errors="replace").splitlines(), damaged
 
@@ -807,7 +803,7 @@ class PyScanner:
         try:
             compiled = [re.compile(p, re.IGNORECASE) for p in patterns]
         except re.error as e:
-            raise ScannerError(f"pattern failed to compile: {e}")
+            raise ScannerError("pattern failed to compile") from e
         hits: set[Path] = set()
         for f in files:
             try:

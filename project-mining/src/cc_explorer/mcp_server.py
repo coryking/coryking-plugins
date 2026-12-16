@@ -11,8 +11,6 @@ import asyncio
 import json
 import os
 import re
-import sys
-import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +24,7 @@ from mcp.types import CallToolRequestParams, TextContent
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
+from . import logs
 from ._claude_paths import _get_projects_dir
 from .activity import build_activity_timeline
 from .usage import get_report as build_usage_report, get_observations as build_usage_observations
@@ -198,16 +197,6 @@ def _reap_age_seconds() -> float:
     return _REAP_DEFAULT_AGE_HOURS * 3600.0
 
 
-def _reaper_log(message: str) -> None:
-    """Emit a reaper diagnostic to STDERR.
-
-    stdout is the stdio MCP protocol channel — writing there corrupts framing.
-    The lifespan runs outside any request, so there's no `ctx` to log through;
-    stderr is the only safe sink (Claude Code captures it to its MCP server log).
-    """
-    print(f"[cc-explorer reaper] {message}", file=sys.stderr, flush=True)
-
-
 def _reap_stale_conversions(age_seconds: float) -> list[Path]:
     """Delete pristine, cold subagent conversion artifacts. Returns reaped paths.
 
@@ -252,14 +241,11 @@ def _run_reaper(phase: str) -> None:
         return
     try:
         reaped = _reap_stale_conversions(_reap_age_seconds())
-    except Exception:  # never let cleanup break the server lifecycle
-        # Log the full traceback (not just repr) so a reaper bug — which would
-        # otherwise silently turn the sweep into a no-op for the whole process —
-        # is diagnosable from the MCP server's stderr log.
-        _reaper_log(f"{phase} sweep failed:\n{traceback.format_exc()}")
+    except Exception as exc:  # never let cleanup break the server lifecycle
+        logs.error("conversion cleanup failed", exc, phase=phase)
         return
     if reaped:
-        _reaper_log(f"{phase}: reaped {len(reaped)} stale conversion artifact(s)")
+        logs.info("removed stale conversion copies", phase=phase, copies=len(reaped))
 
 
 @asynccontextmanager
@@ -360,8 +346,33 @@ class ParameterRepairMiddleware(Middleware):
         return getattr(tool, "parameters", None)
 
 
+class CallLogMiddleware(Middleware):
+    """Log one timing line per tool call, and where an unexpected failure came from."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        tool = context.message.name
+        with logs.timed_call(tool) as fields:
+            try:
+                result = await call_next(context)
+            except ToolError as exc:
+                # A ToolError is an answer to the caller, unless it is FastMCP's
+                # wrapper around an exception the tool did not expect.
+                cause: BaseException = exc
+                while isinstance(cause, ToolError) and cause.__cause__:
+                    cause = cause.__cause__
+                if cause is not exc and str(exc).startswith("Error calling tool"):
+                    logs.error("tool call failed unexpectedly", cause, tool=tool)
+                raise
+            fields["hits"] = (result.structured_content or {}).get("total_hits")
+            return result
+
+
 class ParserDiagnosticsMiddleware(Middleware):
-    """Bound parser stderr to one summary per tool call, including failures.
+    """Bound parser diagnostics to one summary per tool call, including failures.
 
     Damaged compressed transcripts also reach the caller, on any tool: text that
     could not be decoded must not pass for text that did not match.
@@ -396,6 +407,7 @@ def _damage_note(damaged: set[Path]) -> str:
     )
 
 
+mcp.add_middleware(CallLogMiddleware())
 mcp.add_middleware(ParserDiagnosticsMiddleware())
 mcp.add_middleware(ParameterRepairMiddleware())
 # Innermost, so arguments are already repaired when another machine gets them.
@@ -2124,4 +2136,5 @@ def delete_conversions(
 
 
 def main():
+    logs.configure()
     mcp.run()

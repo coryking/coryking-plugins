@@ -33,6 +33,7 @@ import contextvars
 import copy
 import json
 import os
+import re
 import shlex
 import socket
 import tempfile
@@ -50,6 +51,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ListToolsRequest
 
+from . import logs
 from .providers import Harness
 
 LOCAL = "local"
@@ -137,7 +139,12 @@ def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]
     command = env.get("CC_EXPLORER_REMOTE_COMMAND") or _DEFAULT_COMMAND
     # The remote answers for itself only, never for its own configured hosts.
     # It also leaves that machine's expired conversion copies to its own sessions.
-    settings = "unset CC_EXPLORER_HOSTS; export CC_EXPLORER_REAP=0; "
+    # Its library logging is off because its stderr is logged here, and an
+    # exception's message can quote a conversation. It keeps its own log.
+    settings = (
+        "unset CC_EXPLORER_HOSTS; "
+        "export CC_EXPLORER_REAP=0 FASTMCP_LOG_LEVEL=CRITICAL; "
+    )
     if homes := env.get("CC_EXPLORER_CODEX_HOMES"):
         settings += f"export CC_EXPLORER_CODEX_HOMES={shlex.quote(homes)}; "
     return [
@@ -152,6 +159,13 @@ def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]
     ]
 
 
+# The MCP client does not expose the exit status of the process it runs, so a
+# shell around ssh reports it as the last line of stderr.
+_EXIT_MARK = "cc-explorer: ssh exited "
+_SSH = f'ssh "$@"; code=$?; echo "{_EXIT_MARK}$code" >&2; exit "$code"'
+_MAX_STDERR = 1 << 18
+
+
 class HostUnavailable(Exception):
     """The machine could not be reached, or stopped answering."""
 
@@ -163,6 +177,7 @@ class _Connection:
         self._stderr = tempfile.TemporaryFile()
         self._started_at = 0  # where stderr stops being startup output
         self._client = connect(self._stderr)
+        self._sent: set[str] = set()  # argument text its stderr might quote
         self.version = ""
 
     @property
@@ -176,18 +191,28 @@ class _Connection:
             self.version = hello.serverInfo.version
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
+        self._sent.update(_strings(arguments))
         return await asyncio.wait_for(
             self._client.call_tool(tool, arguments, raise_on_error=False), CALL_TIMEOUT
         )
 
-    def reason(self, exc: BaseException) -> str:
-        """SSH's or the remote command's last words, else the exception."""
+    def stderr(self) -> tuple[str, int | None]:
+        """What the process has said since it started, and ssh's exit status."""
+        if self.closed:  # by a sibling call that hit the same failure first
+            return "", None
         # pread: the running process shares this file's write position.
         fd = self._stderr.fileno()
         size = os.fstat(fd).st_size
-        start = max(self._started_at, size - 4096)
-        text = os.pread(fd, size - start, start).decode(errors="replace")
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        start = max(self._started_at, size - _MAX_STDERR)
+        text = os.pread(fd, size - start, start).decode(errors="replace").strip()
+        code = None
+        if match := re.search(rf"(?:^|\n){_EXIT_MARK}(\d+)$", text):
+            text, code = text[: match.start()].rstrip(), int(match[1])
+        return logs.without(text, self._sent), code
+
+    def reason(self, exc: BaseException) -> str:
+        """SSH's or the remote command's last words, else the exception."""
+        lines = [line.strip() for line in self.stderr()[0].splitlines() if line.strip()]
         return (lines[-1] if lines else str(exc) or type(exc).__name__)[:300]
 
     async def close(self) -> None:
@@ -221,18 +246,26 @@ class RemoteHost:
         # The full environment, so SSH can find the caller's agent.
         return Client(
             StdioTransport(
-                "ssh", ssh_arguments(self._spec.target), env=dict(os.environ), log_file=stderr
+                "sh",
+                ["-c", _SSH, "ssh", *ssh_arguments(self._spec.target)],
+                env=dict(os.environ),
+                log_file=stderr,
             )
         )
 
     async def _open(self) -> _Connection:
         connection = _Connection(self._connect)
+        began = time.monotonic()
         try:
             await connection.open()
         except TimeoutError as exc:
+            self._log_failure(connection, "starting", began, exc)
             await connection.close()
             raise self._failure(f"did not start within {CONNECT_TIMEOUT:.0f}s") from exc
         except Exception as exc:
+            # ssh itself exits 255; anything else came from the remote command.
+            stage = "connecting" if connection.stderr()[1] == 255 else "starting"
+            self._log_failure(connection, stage, began, exc)
             reason = connection.reason(exc)
             await connection.close()
             raise self._failure(reason) from exc
@@ -241,6 +274,26 @@ class RemoteHost:
             raise
         self._failed = None
         return connection
+
+    def _log_failure(
+        self,
+        connection: _Connection,
+        stage: str,
+        began: float,
+        exc: BaseException,
+        msg: str = "another machine could not be searched",
+    ) -> None:
+        stderr, exit_code = connection.stderr()
+        logs.warning(
+            msg,
+            host=self.name,
+            target=self._spec.target,
+            stage=stage,
+            seconds=round(time.monotonic() - began, 3),
+            error=type(exc).__name__,
+            exit_code=exit_code,
+            stderr=stderr,
+        )
 
     def _failure(self, reason: str) -> HostUnavailable:
         self._failed = (time.monotonic(), reason)
@@ -287,28 +340,63 @@ class RemoteHost:
 
         ToolError is the remote tool's own error.
         """
+        stats = logs.current_call()
         while True:
             # A connection held from earlier may have died while the machine
             # slept, which only shows on use. These calls are reads, so repeat.
             reused = self._opening is not None and self._opening.done()
-            connection = await self._connection()
+            began = time.monotonic()
+            try:
+                connection = await self._connection()
+            finally:
+                if stats:
+                    stats.host(self.name, connect_seconds=round(time.monotonic() - began, 3))
+            began = time.monotonic()
             try:
                 result = await connection.call(tool, arguments)
                 break
             except TimeoutError as exc:
+                self._log_failure(connection, "searching", began, exc)
                 self._drop(connection)
                 raise HostUnavailable(
                     f"no answer within {CALL_TIMEOUT:.0f}s. {NARROW_ADVICE}"
                 ) from exc
             except Exception as exc:
-                # A sibling call may have closed this connection's stderr already.
-                reason = str(exc) if connection.closed else connection.reason(exc)
+                self._log_failure(
+                    connection, "searching", began, exc,
+                    *(["connection to another machine died; reconnecting"] if reused else []),
+                )
+                reason = connection.reason(exc)
                 self._drop(connection)
                 if not reused:
                     raise HostUnavailable(f"connection lost: {reason}") from exc
+            finally:
+                if stats:
+                    stats.host(self.name, search_seconds=round(time.monotonic() - began, 3))
         if result.is_error:
-            raise ToolError("\n".join(getattr(b, "text", "") for b in result.content))
+            message = "\n".join(getattr(b, "text", "") for b in result.content)
+            # An unexpected exception's text can quote a conversation. That machine's
+            # own log has where it came from.
+            expected = not message.startswith("Error calling tool")
+            logs.info(
+                "another machine answered with an error",
+                host=self.name,
+                tool=tool,
+                **({"answer": logs.without(message, _strings(arguments))} if expected else {}),
+            )
+            raise ToolError(message)
         return result.structured_content or {}, outdated(connection.version)
+
+
+def _strings(value: Any) -> set[str]:
+    """Every string inside a tool call's arguments."""
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, Mapping):
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        return set()
+    return {text for item in value for text in _strings(item)}
 
 
 def _result(structured: dict[str, Any]) -> ToolResult:
@@ -460,6 +548,12 @@ class RemoteHostsMiddleware(Middleware):
         answers: list[dict[str, Any]] = []
         for host_name, call in calls.items():
             if host_name not in finished:
+                logs.warning(
+                    "another machine was still searching at the time limit",
+                    host=host_name,
+                    tool=name,
+                    seconds=self.fan_out_timeout,
+                )
                 incomplete[host_name] = (
                     f"no answer within {self.fan_out_timeout:.0f}s, so its history is missing "
                     f"here. Repeat with host={host_name!r}. {NARROW_ADVICE}"

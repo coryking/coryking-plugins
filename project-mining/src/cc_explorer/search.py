@@ -15,6 +15,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Sequence, TypeGuard
 
+from . import logs
 from .models import (
     AssistantTranscriptEntry,
     BaseTranscriptEntry,
@@ -484,6 +485,8 @@ def promote_refs(refs: Iterable[SessionRef]) -> list[SessionInfo]:
     goes through here, so the "load returned None means skip it" convention
     lives in one place.
     """
+    refs = list(refs)
+    logs.count_chats(len(refs))
     return [info for ref in refs if (info := SessionInfo.load(ref)) is not None]
 
 

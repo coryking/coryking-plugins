@@ -182,9 +182,9 @@ class TestCacheMaxBytes:
 
 
 class TestSkippedLineReporting:
-    """Malformed lines are counted to stderr; structural headers stay silent."""
+    """Malformed lines are counted in the log; structural headers stay silent."""
 
-    def test_malformed_lines_reported(self, tmp_path, capsys):
+    def test_malformed_lines_reported(self, tmp_path, logged):
         p = tmp_path / "bad.jsonl"
         with open(p, "w") as f:
             f.write(json.dumps(_make_entry("good")) + "\n")
@@ -194,11 +194,10 @@ class TestSkippedLineReporting:
         entries = load_transcript(p)
 
         assert len(entries) == 1
-        err = capsys.readouterr().err
-        assert "skipped 2 line(s) across 1 transcript(s)" in err
-        assert "1 malformed, 1 unsupported" in err
+        [event] = logged.take()
+        assert (event["transcripts"], event["malformed"], event["unsupported"]) == (1, 1, 1)
 
-    def test_structural_headers_silent(self, tmp_path, capsys):
+    def test_structural_headers_silent(self, tmp_path, logged):
         """mode/permission-mode/custom-title/provenance lines are expected —
         skipped without noise and without inflating the skip count."""
         p = tmp_path / "headers.jsonl"
@@ -212,4 +211,4 @@ class TestSkippedLineReporting:
         entries = load_transcript(p)
 
         assert len(entries) == 1
-        assert "skipped" not in capsys.readouterr().err
+        assert logged.take() == []
