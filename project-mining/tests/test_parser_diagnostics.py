@@ -29,7 +29,7 @@ def write_transcript(path: Path, broken: bool = True, matching: bool = True) -> 
 
 
 @pytest.mark.parametrize("file_count", [1, 500])
-def test_search_result_survives_capture_cap(tmp_path, monkeypatch, capsys, file_count):
+def test_search_result_survives_capture_cap(tmp_path, monkeypatch, capsys, logged, file_count):
     refs = []
     for index in range(file_count):
         path = tmp_path / f"{index:08x}-1111-2222-3333-444444444444.jsonl"
@@ -45,14 +45,16 @@ def test_search_result_survives_capture_cap(tmp_path, monkeypatch, capsys, file_
         }))
         captured = capsys.readouterr()
         assert captured.out == ""
-        assert len(captured.err.splitlines()) == 1
-        assert len(captured.err) < 512
+        [skipped, call] = logged.take()
         # search_projects parses only the lines rg matched: per file, the
         # matching entry plus the unsupported agent-setting record that also
         # names the target. The malformed lines never match, so never parse.
-        assert f"{file_count} transcript(s)" in captured.err
-        assert "0 malformed" in captured.err
-        assert f"{file_count} unsupported" in captured.err
+        assert skipped == {
+            "level": "info", "msg": "skipped transcript lines",
+            "transcripts": file_count, "malformed": 0, "unsupported": file_count,
+        }
+        assert (call["tool"], call["outcome"]) == ("search_projects", "ok")
+        assert (call["chats"], call["hits"]) == (file_count, 1)
         serialized = json.dumps(result.structured_content)
         visible = (captured.err + serialized)[:20_000]
         assert serialized in visible
@@ -60,37 +62,35 @@ def test_search_result_survives_capture_cap(tmp_path, monkeypatch, capsys, file_
         assert result.structured_content["total_hits"] == 1
 
 
-def test_unsupported_records_are_not_malformed(tmp_path, capsys):
+def test_unsupported_records_are_not_malformed(tmp_path, logged):
     path = tmp_path / "unsupported.jsonl"
     write_transcript(path, broken=False)
     assert len(load_transcript(path)) == 1
-    err = capsys.readouterr().err
-    assert "2 unsupported" in err
-    assert "0 malformed" in err
-    assert "unparseable" not in err
+    [event] = logged.take()
+    assert (event["level"], event["malformed"], event["unsupported"]) == ("info", 0, 2)
 
 
-def test_debug_details_include_cached_file_counts(tmp_path, monkeypatch, capsys):
+def test_debug_details_include_cached_file_counts(tmp_path, monkeypatch, logged):
     path = tmp_path / "debug.jsonl"
     write_transcript(path)
     load_transcript(path)
-    capsys.readouterr()
+    logged.take()
     monkeypatch.setenv("CC_EXPLORER_PARSER_DEBUG", "1")
     load_transcript(path)
-    err = capsys.readouterr().err
-    assert str(path) in err
-    assert "2 malformed" in err and "2 unsupported" in err
+    detail = logged.take()[0]
+    assert (detail["path"], detail["malformed"], detail["unsupported"]) == (str(path), 2, 2)
 
 
 @pytest.mark.parametrize("record", ["[]", "null", "42", '{}', '{"type": []}'])
-def test_invalid_record_shapes_count_as_malformed(tmp_path, capsys, record):
+def test_invalid_record_shapes_count_as_malformed(tmp_path, logged, record):
     path = tmp_path / "invalid.jsonl"
     path.write_text(record + "\n")
     assert load_transcript(path) == []
-    assert "1 malformed" in capsys.readouterr().err
+    [event] = logged.take()
+    assert (event["level"], event["malformed"]) == ("warning", 1)
 
 
-def test_batch_deduplicates_even_when_file_is_uncached(tmp_path, monkeypatch, capsys):
+def test_batch_deduplicates_even_when_file_is_uncached(tmp_path, monkeypatch, logged):
     from cc_explorer import parser
 
     monkeypatch.setattr(parser, "_cache", parser.TranscriptCache(max_bytes=1))
@@ -100,25 +100,25 @@ def test_batch_deduplicates_even_when_file_is_uncached(tmp_path, monkeypatch, ca
         load_transcript(path)
         with collect_parser_diagnostics():
             load_transcript(path)
-        assert capsys.readouterr().err == ""
-    err = capsys.readouterr().err
-    assert len(err.splitlines()) == 1
-    assert "1 transcript(s): 2 malformed, 2 unsupported" in err
+        assert logged.take() == []
+    [event] = logged.take()
+    assert (event["transcripts"], event["malformed"], event["unsupported"]) == (1, 2, 2)
 
 
-def test_changed_file_replaces_cached_diagnostics(tmp_path, capsys):
+def test_changed_file_replaces_cached_diagnostics(tmp_path, logged):
     path = tmp_path / "changed.jsonl"
     write_transcript(path)
     load_transcript(path)
-    capsys.readouterr()
+    logged.take()
     previous_mtime = path.stat().st_mtime
     write_transcript(path, broken=False)
     os.utime(path, (previous_mtime + 1, previous_mtime + 1))
     load_transcript(path)
-    assert "0 malformed, 2 unsupported" in capsys.readouterr().err
+    [event] = logged.take()
+    assert (event["malformed"], event["unsupported"]) == (0, 2)
 
 
-def test_concurrent_calls_do_not_merge_diagnostics(tmp_path, capsys):
+def test_concurrent_calls_do_not_merge_diagnostics(tmp_path, logged):
     from fastmcp import FastMCP
     from cc_explorer.mcp_server import ParserDiagnosticsMiddleware
 
@@ -149,14 +149,12 @@ def test_concurrent_calls_do_not_merge_diagnostics(tmp_path, capsys):
 
     results = asyncio.run(run())
     assert [r.structured_content for r in results] == [{"index": 0}, {"index": 1}]
-    lines = capsys.readouterr().err.splitlines()
-    assert len(lines) == 2
-    assert all("1 transcript(s)" in line for line in lines)
-    assert any("2 malformed, 2 unsupported" in line for line in lines)
-    assert any("0 malformed, 2 unsupported" in line for line in lines)
+    assert sorted(
+        (e["transcripts"], e["malformed"], e["unsupported"]) for e in logged.take()
+    ) == [(1, 0, 2), (1, 2, 2)]
 
 
-def test_failed_call_reports_and_does_not_leak_into_next_call(tmp_path, capsys):
+def test_failed_call_reports_and_does_not_leak_into_next_call(tmp_path, logged):
     from fastmcp import FastMCP
     from fastmcp.exceptions import ToolError
     from cc_explorer.mcp_server import ParserDiagnosticsMiddleware
@@ -178,11 +176,10 @@ def test_failed_call_reports_and_does_not_leak_into_next_call(tmp_path, capsys):
     async def run():
         with pytest.raises(ToolError, match="expected failure"):
             await server.call_tool("fail", {})
-        err = capsys.readouterr().err
-        assert err.count("[cc-explorer parser]") == 1
-        assert "2 malformed, 2 unsupported" in err
+        [event] = logged.take()
+        assert (event["malformed"], event["unsupported"]) == (2, 2)
         result = await server.call_tool("clean", {})
         assert result.structured_content == {"ok": True}
-        assert capsys.readouterr().err == ""
+        assert logged.take() == []
 
     asyncio.run(run())

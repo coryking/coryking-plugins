@@ -1,6 +1,6 @@
 [project]
 name = "cc-explorer"
-version = "2.3.1"
+version = "2.4.0"
 description = "MCP server for exploring Claude Code and Codex transcripts — search conversations, quote moments, inspect subagents."
 requires-python = ">=3.11"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
     "fastmcp>=3.4.2",
     "cachetools>=7.1",
     "orjson>=3.11",
+    "platformdirs>=4.0",
     "backports.zstd>=1.0; python_version < '3.14'",
 ]
 

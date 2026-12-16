@@ -25,13 +25,13 @@ actually asking.
 
 from __future__ import annotations
 
-import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
+from . import logs
 from .conversion import read_provenance
 from .corpus import Corpus, ScannerError, SessionRef
 from .models import (
@@ -193,12 +193,7 @@ def error_candidate_files(
     try:
         return corpus.matching_files([ERROR_FLAG_PATTERN]), True
     except ScannerError as e:
-        # stderr, never stdout — stdout is the stdio MCP protocol channel.
-        print(
-            f"[cc-explorer failures] error prefilter failed ({e}); scanning all "
-            f"transcripts",
-            file=sys.stderr,
-        )
+        logs.warning("error prefilter failed; reading every transcript", reason=str(e))
         return [(ref, ref.transcript_files()) for ref in corpus.refs], False
 
 

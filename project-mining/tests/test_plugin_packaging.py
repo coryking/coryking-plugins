@@ -31,4 +31,5 @@ def test_codex_plugin_launches_cc_explorer_from_plugin_root():
         ],
         "cwd": ".",
         "startup_timeout_sec": 30,
+        "tool_timeout_sec": 720,
     }

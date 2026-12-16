@@ -10,7 +10,6 @@ Core functions:
 """
 
 import os
-import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -23,6 +22,7 @@ import orjson
 from cachetools import LRUCache
 from pydantic import BaseModel
 
+from . import logs
 from .rollouts import RolloutDamaged, open_rollout, stat_rollout
 from .utils import PrefixId
 from .models import (
@@ -246,28 +246,26 @@ class ParserDiagnostics:
             self.malformed += malformed
             self.unsupported += unsupported
             if os.environ.get("CC_EXPLORER_PARSER_DEBUG") == "1":
-                print(
-                    f"[cc-explorer parser debug] {str(path)!r}: "
-                    f"{malformed} malformed, {unsupported} unsupported line(s)",
-                    file=sys.stderr,
+                logs.info(
+                    "skipped transcript lines in one file",
+                    path=str(path), malformed=malformed, unsupported=unsupported,
                 )
 
     def report(self) -> None:
         if self._paths:
-            # Constant shape: no filenames or record-type lists in ordinary
-            # output. stdout belongs exclusively to the MCP protocol.
-            print(
-                f"[cc-explorer parser] skipped {self.malformed + self.unsupported} "
-                f"line(s) across {len(self._paths)} transcript(s): "
-                f"{self.malformed} malformed, {self.unsupported} unsupported. "
-                "Per-file details: CC_EXPLORER_PARSER_DEBUG=1.",
-                file=sys.stderr,
+            # Constant shape; CC_EXPLORER_PARSER_DEBUG=1 adds per-file details.
+            # Record types this parser does not use are routine; broken lines are not.
+            (logs.warning if self.malformed else logs.info)(
+                "skipped transcript lines",
+                transcripts=len(self._paths),
+                malformed=self.malformed,
+                unsupported=self.unsupported,
             )
         if self.damaged:
-            print(
-                f"[cc-explorer parser] {len(self.damaged)} compressed transcript(s) "
-                "damaged: only the part before the damage was read.",
-                file=sys.stderr,
+            logs.warning(
+                "compressed transcripts damaged; only the part before the damage was read",
+                transcripts=len(self.damaged),
+                examples=[str(path) for path in sorted(self.damaged)[:5]],
             )
 
 
@@ -278,7 +276,7 @@ _diagnostics: ContextVar[ParserDiagnostics | None] = ContextVar(
 
 @contextmanager
 def collect_parser_diagnostics() -> Iterator[ParserDiagnostics]:
-    """Aggregate a batch into one stderr summary, including on failure.
+    """Aggregate a batch into one logged summary, including on failure.
 
     MCP middleware owns the outer scope. ContextVars propagate into FastMCP's
     sync worker threads and keep concurrent requests independent. Library
