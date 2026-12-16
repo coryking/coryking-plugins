@@ -453,7 +453,7 @@ ProjectsParam = Annotated[
     list[str] | None,
     Field(
         description=(
-            "Projects to look in — each a path or a bare name (bare → ~/projects/<name>); "
+            "Projects to look in — each a path, or a name covering every project so named; "
             "worktrees are flattened into their repo automatically. Omit to look across ALL "
             "projects (cross-project recall). Pass the `project` value from a search/list "
             "result to scope to one."
@@ -815,7 +815,7 @@ def list_project_sessions(
     ] = None,
 ) -> SessionListResponse:
     """List sessions and statistics. Defaults to the current project; empty filters return an empty list. agents counts direct dispatches; agents_present includes discovered workflow children. Browsing token estimates are not usage accounting."""
-    proj_sel = projects if projects else [resolve_project(None)]
+    proj_sel = projects if projects else [str(Path.cwd())]
     sessions, _ = _load_all_sessions(proj_sel, harnesses, after)
     sessions = [s for s in sessions if s.message_count >= min_messages]
     sessions = [s for s in sessions if s.stats.tool_use_count >= min_tools]
@@ -1815,7 +1815,7 @@ def convert_session(
     ] = None,
     dest_project: Annotated[
         str | None,
-        Field(description="subagent_to_session only: project (path or bare name) to write the new session into. Default: the source's own project."),
+        Field(description="subagent_to_session only: project (path, or a name only one project has) to write the new session into. Default: the source's own project."),
     ] = None,
 ) -> ConvertSessionResponse:
     """Copy a session to a Claude subagent, or a Claude subagent to a top-level session. Originals are untouched. Codex session sources convert as text, omitting private reasoning and shortening tool output. The response supplies created identity, provenance, environment and handoff instructions. Resuming requires a compatible harness operation; creating a copy does not guarantee that capability. Interview replies are generated testimony, not original records."""
