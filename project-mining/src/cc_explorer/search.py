@@ -33,7 +33,7 @@ from .models import (
 from .corpus import EPOCH as _EPOCH, Corpus, SessionRef, TranscriptSource
 from .formatting import _match_example
 from .conversion import read_provenance
-from .parser import load_transcript
+from .parser import load_transcript, report_unreadable
 from .providers import Harness, provider_for
 from .subagents import collect_agent_files, discover_subagents, resolve_subagents_dir
 from .utils import PrefixId, smart_truncate
@@ -255,7 +255,10 @@ class SessionInfo:
             entries = provider_for(ref.harness).load_transcript(
                 ref.paths or (ref.path,)
             )
+        except FileNotFoundError:
+            return None  # deleted since it was listed
         except OSError:
+            report_unreadable(ref.path)
             return None
         if not entries:
             return None

@@ -268,6 +268,11 @@ def test_multiple_and_skippable_frames_read_as_one_stream(home) -> None:
         assert stream.read(10) == data[cut + 5:cut + 15]
 
 
+def _says_damaged(result: dict) -> bool:
+    [sentence] = result["missing_history"]
+    return next(iter(result)) == "missing_history" and "1 Codex chat(s)" in sentence and "damaged" in sentence
+
+
 def _damaged(path: Path, how: str) -> Path:
     """The whole rollout is decodable; what follows it is not."""
     good = zstd.compress(path.read_bytes())
@@ -285,9 +290,9 @@ def test_damage_keeps_the_readable_part_and_is_reported(home, monkeypatch, use_r
     found = _call("search_projects", patterns=["green"])
     assert found["total_hits"] == 1
     missed = _call("search_projects", patterns=["absent"])
-    assert missed["total_hits"] == 0 and missed["damaged_transcripts"] == 1
-    assert _call("browse_session", session=OTHER)["damaged_transcripts"] == 1
-    assert "damaged_transcripts" not in _call("grep_session", session=BASE, patterns=["blue"])
+    assert missed["total_hits"] == 0 and _says_damaged(missed)
+    assert _says_damaged(_call("browse_session", session=OTHER))
+    assert "missing_history" not in _call("grep_session", session=BASE, patterns=["blue"])
 
     records, coverage = snapshot(path, home)
     assert len(records) == 4
@@ -299,8 +304,9 @@ def test_an_undecodable_rollout_is_reported_not_silently_absent(home, data) -> N
     path = _compress(_path(home, OTHER), data)
     with pytest.raises(RolloutDamaged), open_rollout(path) as stream:
         stream.read()
-    assert _call("search_projects", patterns=["green"])["damaged_transcripts"] == 1
-    with pytest.raises(ToolError, match="damaged_transcripts: 1"):
+    [sentence] = _call("search_projects", patterns=["green"])["missing_history"]
+    assert "1 chat(s) on" in sentence and "could not be read" in sentence
+    with pytest.raises(ToolError, match="could not be read"):
         _call("grep_session", session=OTHER, patterns=["green"])
     _, coverage = snapshot(path, home)
     assert "compressed_source_damaged" in coverage.reasons

@@ -18,6 +18,7 @@ from cc_explorer.models import (
     TranscriptStats,
     UserMessageModel,
 )
+from cc_explorer.records import Found, SearchRecords
 from cc_explorer.responses import SearchProjectsResponse
 from cc_explorer.search import (
     SessionInfo,
@@ -74,7 +75,7 @@ def two_project_response():
     ]
     with _patch_entries({"a.jsonl": ENTRIES_A, "b.jsonl": ENTRIES_B}):
         results = triage_multi(sessions, ["comment_count"])
-        return SearchProjectsResponse.from_triage(results, projects_searched=2)
+        return SearchProjectsResponse.combine([Found(SearchRecords(projects=[PROJECT_A, PROJECT_B], patterns=SearchRecords.matches(results)))], {})
 
 
 def test_examples_preserve_session_provenance(two_project_response):
@@ -103,7 +104,7 @@ class TestNoEscapedNewlines:
         session = _session(SESSION_A_ID, "a.jsonl", TS_A)
         with _patch_entries({"a.jsonl": entries}):
             results = triage_multi([session], ["comment_count"])
-            response = SearchProjectsResponse.from_triage(results, projects_searched=1)
+            response = SearchProjectsResponse.combine([Found(SearchRecords(projects=[PROJECT_A], patterns=SearchRecords.matches(results)))], {})
         match = response.matches[0]
         assert match.examples
         for ex in match.examples:

@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 
 from cc_explorer.mcp_server import _current_session_id, _exclude_current_session
-from cc_explorer.responses import SearchProjectsResponse, SessionListResponse
+from cc_explorer.records import Found, SearchRecords
+from cc_explorer.responses import SearchProjectsResponse, SessionListResponse, SessionRecords
 from cc_explorer.search import SessionInfo, TriageResult
 from cc_explorer.utils import PrefixId
 
@@ -98,7 +99,7 @@ def test_exclude_noop_when_env_absent(monkeypatch):
 
 def test_session_list_marks_only_current_row():
     sessions = [_session(CALLER_ID), _session(OTHER_ID)]
-    resp = SessionListResponse.from_sessions(sessions, current_session=CALLER_ID)
+    resp = SessionListResponse.combine([Found(SessionRecords.of(sessions, CALLER_ID))], {})
     assert resp.total == 2  # nothing dropped
     by_id = {s.session: s for s in resp.sessions}
     assert by_id[PrefixId(CALLER_ID)].is_current is True
@@ -107,14 +108,14 @@ def test_session_list_marks_only_current_row():
 
 def test_session_list_marks_nothing_without_current():
     sessions = [_session(CALLER_ID), _session(OTHER_ID)]
-    resp = SessionListResponse.from_sessions(sessions, current_session=None)
+    resp = SessionListResponse.combine([Found(SessionRecords.of(sessions, None))], {})
     assert all(s.is_current is None for s in resp.sessions)
 
 
 def test_is_current_omitted_from_serialization_when_false():
     # SparseModel drops None — the marker only costs tokens on the one row.
     sessions = [_session(OTHER_ID)]
-    resp = SessionListResponse.from_sessions(sessions, current_session=CALLER_ID)
+    resp = SessionListResponse.combine([Found(SessionRecords.of(sessions, CALLER_ID))], {})
     dumped = resp.model_dump()
     assert "is_current" not in dumped["sessions"][0]
 
@@ -125,9 +126,9 @@ def test_is_current_omitted_from_serialization_when_false():
 def test_search_response_surfaces_excluded():
     other = _session(OTHER_ID)
     triage = [("foo", [TriageResult(session=other, count=3, example="foo bar")])]
-    resp = SearchProjectsResponse.from_triage(
-        triage, projects_searched=1, excluded_current_session=PrefixId(CALLER_ID)
-    )
+    resp = SearchProjectsResponse.combine([Found(SearchRecords(
+        projects=["/p"], patterns=SearchRecords.matches(triage), caller=CALLER_ID, excluded_caller=True,
+    ))], {})
     assert resp.excluded_current_session == PrefixId(CALLER_ID)
     # serializes to the short form
     assert resp.model_dump()["excluded_current_session"] == "afcc2acb"
@@ -136,7 +137,9 @@ def test_search_response_surfaces_excluded():
 def test_search_response_omits_marker_when_nothing_excluded():
     other = _session(OTHER_ID)
     triage = [("foo", [TriageResult(session=other, count=1, example="foo")])]
-    resp = SearchProjectsResponse.from_triage(triage, projects_searched=1)
+    resp = SearchProjectsResponse.combine(
+        [Found(SearchRecords(projects=["/p"], patterns=SearchRecords.matches(triage)))], {}
+    )
     assert "excluded_current_session" not in resp.model_dump()
 
 

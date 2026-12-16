@@ -247,7 +247,7 @@ def test_project_discovery_includes_codex_only_projects(monkeypatch, tmp_path: P
 
     projects = discover_projects()
 
-    assert [(p.path, p.session_count) for p in projects] == [("/repo/codex-only", 1)]
+    assert [(p.path, len(p.chats)) for p in projects] == [("/repo/codex-only", 1)]
 
 
 def test_session_summary_exposes_harness(session_info) -> None:

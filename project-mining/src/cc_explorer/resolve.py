@@ -24,6 +24,13 @@ from .subagents import collect_agent_files, resolve_subagents_dir
 from .utils import PrefixId
 
 
+class NotHere(ToolError):
+    """What the caller named is not in this machine's history.
+
+    Distinct from every other error because another machine may have it.
+    """
+
+
 def resolve_unique_ref_or_none(
     refs: list[SessionRef], session: str
 ) -> Optional[SessionRef]:
@@ -73,7 +80,7 @@ def resolve_unique_ref(refs: list[SessionRef], session: str) -> SessionRef:
     """
     ref = resolve_unique_ref_or_none(refs, session)
     if ref is None:
-        raise ToolError(f"No session matching: {session}")
+        raise NotHere(f"No session matching: {session}")
     return ref
 
 

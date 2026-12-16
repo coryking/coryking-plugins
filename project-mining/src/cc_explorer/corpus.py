@@ -39,6 +39,7 @@ from . import logs
 from ._project_visibility import is_hidden_path
 from .parser import report_damaged
 from .providers import Harness, parse_harnesses, providers_for
+from .providers.base import project_identity
 from .providers.codex import CodexProvider
 from .rollouts import RolloutDamaged, open_rollout, readable_in_place, stat_rollout
 from .subagents import resolve_subagents_dir
@@ -61,35 +62,53 @@ MIN_ID_LEN = 6
 # =============================================================================
 
 
-def resolve_projects(projects: Optional[Sequence[str]] = None) -> list[str]:
-    """The project paths a selector covers: what reading tools look in.
+def settle_project(project: str) -> str:
+    """A selector that means the same on every machine, and to every harness.
 
-    Empty / None ⇒ every project on disk, flattened across git worktrees by
-    `discover_projects`. Otherwise each entry is a path, taken as-is, or a name,
-    which covers EVERY project in the corpus with that name: a clone, a deleted
+    A path becomes its project's own: absolute, and the repository rather than
+    one of its worktrees, because that is what chats are filed under. A name
+    stays a name.
+    """
+    if _is_project_name(project):
+        return project
+    return project_identity(str(Path(project).expanduser()))[0]
+
+
+def projects_by_selector(projects: Sequence[str]) -> dict[str, list[str]]:
+    """The project paths each selector covers.
+
+    A name covers EVERY project in the corpus that has it: a clone, a deleted
     worktree, or a directory that only exists on the machine the history came
     from. A name unknown to the corpus means ~/projects/<name>, without
     requiring that directory to exist; transcripts outlive working directories.
-    De-duplicates while preserving order.
+    """
+    known = discover_projects() if any(map(_is_project_name, projects)) else []
+    return {
+        project: (
+            sorted({p.path for p in known if p.name == project})
+            or [str(Path.home() / "projects" / project)]
+        )
+        if _is_project_name(project)
+        else [settle_project(project)]
+        for project in projects
+    }
+
+
+def resolve_projects(projects: Optional[Sequence[str]] = None) -> list[str]:
+    """Every project path a list of selectors covers, once each, in order.
+
+    Empty / None ⇒ every project on disk, flattened across git worktrees.
     """
     if not projects:
         return [p.path for p in discover_projects()]
-
-    known = discover_projects() if any(_is_project_name(p) for p in projects) else []
-    resolved: dict[str, None] = {}
-    for project in projects:
-        if _is_project_name(project):
-            named = sorted({p.path for p in known if p.name == project})
-            resolved.update(
-                dict.fromkeys(named or [str(Path.home() / "projects" / project)])
-            )
-        else:
-            resolved[project] = None
-    return list(resolved)
+    covered = projects_by_selector(projects).values()
+    return list(dict.fromkeys(path for paths in covered for path in paths))
 
 
 def resolve_project(project: str) -> str:
-    """The one project a selector names, for tools that write into it."""
+    """The one directory a selector names, for tools that write into it."""
+    if not _is_project_name(project):
+        return project
     matches = resolve_projects([project])
     if len(matches) > 1:
         raise ValueError(
@@ -144,14 +163,14 @@ class ProjectInfo:
 
     `path` is the canonical main-worktree path (the git repo root); `encoded_dirs`
     are every `~/.claude/projects/<encoded>/` directory that pools into it (main
-    plus linked worktrees). `session_count` and `last_active` are cheap aggregates
-    over those dirs (file count and max mtime — no transcript parse).
+    plus linked worktrees). `chats` and `last_active` come from those dirs' file
+    names and modification times, with no transcript parse.
     """
 
     path: str
     name: str
     encoded_dirs: list[Path] = field(default_factory=list)
-    session_count: int = 0
+    chats: set[str] = field(default_factory=set)  # harness:session
     last_active: Optional[datetime] = None
 
 
@@ -262,7 +281,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         proj.encoded_dirs.append(enc)
 
         for jsonl in jsonls:
-            proj.session_count += 1
+            proj.chats.add(f"{Harness.claude.value}:{jsonl.stem}")
             try:
                 mtime = datetime.fromtimestamp(jsonl.stat().st_mtime, tz=timezone.utc)
             except OSError:
@@ -279,7 +298,7 @@ def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo
         if proj is None:
             proj = ProjectInfo(path=repo, name=Path(repo).name)
             pooled[repo] = proj
-        proj.session_count += 1
+        proj.chats.add(f"{Harness.codex.value}:{ref.session_id.full}")
         try:
             mtime = datetime.fromtimestamp(stat_rollout(ref.path).st_mtime, tz=timezone.utc)
         except OSError:
