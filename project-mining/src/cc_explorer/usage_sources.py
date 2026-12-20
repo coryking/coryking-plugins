@@ -117,19 +117,54 @@ def snapshot(path: Path, root: Path, observed: SourceCoverage | None = None) -> 
     return records, cov
 
 
+_DEFAULT_READ_BUDGET_MB = 6144
+
+
+def read_budget_bytes() -> int:
+    """Transcript bytes one usage call may read (CC_EXPLORER_USAGE_READ_MB, default 6 GB).
+
+    What a report keeps grows with what it reads, and an MCP worker thread
+    cannot be cancelled: a call its client gave up on keeps reading. The budget
+    stops such a call before it takes the machine's memory.
+    """
+    raw = os.environ.get("CC_EXPLORER_USAGE_READ_MB")
+    try:
+        mb = float(raw) if raw else 0
+    except ValueError:
+        mb = 0
+    return int((mb if mb > 0 else _DEFAULT_READ_BUDGET_MB) * 1024 * 1024)
+
+
+class ReadBudgetExceeded(ValueError):
+    """A usage call would read more history than one call may hold."""
+
+
 class SnapshotReader:
     """One bounded read per physical source in one report/observation call."""
 
-    def __init__(self):
+    def __init__(self, budget: int | None = None):
         self._snapshots = {}
+        self.budget = read_budget_bytes() if budget is None else budget
+        self.bytes_read = 0
 
     def read(self, path: Path, root: Path):
         key = (path, root)
         if key not in self._snapshots:
-            self._snapshots[key] = snapshot(path, root)
+            self._snapshots[key] = self._read(path, root)
         elif self._snapshots[key][0] is None:
-            self._snapshots[key] = snapshot(path, root, self._snapshots[key][1])
+            self._snapshots[key] = self._read(path, root, self._snapshots[key][1])
         return self._snapshots[key]
+
+    def _read(self, path: Path, root: Path, observed: SourceCoverage | None = None):
+        records, cov = snapshot(path, root) if observed is None else snapshot(path, root, observed)
+        self.bytes_read += cov.read_boundary
+        if self.bytes_read > self.budget:
+            raise ReadBudgetExceeded(
+                f"Stopped after reading {self.bytes_read / 2**30:.1f} GB of history, over this call's "
+                f"{self.budget / 2**30:.1f} GB limit (CC_EXPLORER_USAGE_READ_MB). Narrow it with "
+                "projects, sessions or a later `after`."
+            )
+        return records, cov
 
     def release_records(self):
         """Keep boundaries, free transcript content after one logical session."""

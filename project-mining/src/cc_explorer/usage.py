@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 import socket
 from typing import Any
 
@@ -80,6 +80,18 @@ def _resolve(value: str, refs: dict[str, ProviderSession]) -> str:
     return matches[0]
 
 
+def _last_written(ref: ProviderSession) -> datetime:
+    """Latest modification time of a session's transcripts; now when unknown."""
+    latest = None
+    for path in ref.paths:
+        try:
+            written = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+        except OSError:
+            return datetime.now(timezone.utc)
+        latest = written if latest is None else max(latest, written)
+    return latest or datetime.now(timezone.utc)
+
+
 def _physical_parent(ref):
     if ref and ref.paths and not ref.metadata.get("nested_only_agent_id"):
         return ref.parent_id
@@ -107,8 +119,16 @@ class Accounting:
         project_scope = list(dict.fromkeys(project_identity(path)[0] for path in scope))
         resolvable = {k: r for k, r in self.refs.items() if not project_scope or r.project_path in project_scope}
         selected = {_resolve(s, resolvable): "explicit" for s in sessions or []}
+        self.skipped_before_window = 0
         if not sessions:
-            selected.update({key: "project_scope" if project_scope else "corpus_scope" for key in resolvable})
+            for key, ref in resolvable.items():
+                # A transcript last written before the window holds nothing in
+                # it; reading it anyway made a windowed corpus report read and
+                # keep every session ever recorded.
+                if self.start is not None and _last_written(ref) < self.start:
+                    self.skipped_before_window += 1
+                    continue
+                selected[key] = "project_scope" if project_scope else "corpus_scope"
         if include_descendants:
             while True:
                 additions = {key: f"descendant_of:{ref.parent_id}" for key, ref in self.refs.items() if key not in selected and ref.parent_id in selected}
@@ -294,7 +314,7 @@ class Accounting:
         self.scope = {"requested_sessions": sessions or [], "projects": project_scope,
             "harnesses": sorted(self.providers), "start": start, "end": end,
             "include_descendants": include_descendants,
-            "member_count": len(self.membership), "membership_reasons": dict(Counter(reason.split(":", 1)[0] for reason in self.membership.values())),
+            "member_count": len(self.membership), "skipped_before_window": self.skipped_before_window, "membership_reasons": dict(Counter(reason.split(":", 1)[0] for reason in self.membership.values())),
             "accounting_basis": "bounded_retained_execution_evidence", "snapshot_consistency": "per_source_observed_boundaries_not_atomic_corpus"}
         self.scope["storage_host"] = socket.gethostname()
         self.project_scope = project_scope
