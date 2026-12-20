@@ -1079,3 +1079,24 @@ def test_holder_cache_refresh_patterns_are_bounded_to_current_ids(corpus, monkey
     assert report.coverage["selection_attribution_uncertain_observations"] == 1
     assert pattern_calls and max(map(len, pattern_calls)) <= 2
     assert all(set(patterns) <= {"current\\-only", "historical\\-0"} for patterns in pattern_calls)
+
+
+def test_window_skips_sessions_last_written_before_it(corpus):
+    import os
+    root, _ = corpus
+    old = write(root / "project" / f"{PARENT}.jsonl", claude("old"))
+    write(root / "project" / f"{THIRD}.jsonl", claude("new", sid=THIRD))
+    stamp = 1759752000  # 2025-10-06T12:00:00Z, a year before the window
+    os.utime(old, (stamp, stamp))
+    report = get_report(harnesses=["claude"], start=TS)
+    assert report.scope["skipped_before_window"] == 1
+    assert [row.identity for row in report.sessions] == [f"claude:{THIRD}"]
+    assert report.totals.categories["output"].observed_subtotal == 5
+
+
+def test_a_call_stops_at_its_read_limit(corpus, monkeypatch):
+    root, _ = corpus
+    write(root / "project" / f"{PARENT}.jsonl", *(claude(f"m{i}") for i in range(50)))
+    monkeypatch.setenv("CC_EXPLORER_USAGE_READ_MB", "0.001")
+    with pytest.raises(ValueError, match="CC_EXPLORER_USAGE_READ_MB"):
+        get_report(harnesses=["claude"])
