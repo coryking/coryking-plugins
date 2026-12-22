@@ -26,14 +26,14 @@ import re
 import shutil
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Protocol, Sequence
+from typing import Callable, Iterable, Iterator, Optional, Protocol, Sequence
 
 import orjson
+from fastmcp.exceptions import ToolError
 
 from . import logs
 from ._project_visibility import is_hidden_path
@@ -43,7 +43,14 @@ from .providers import Harness, parse_harnesses, providers_for
 from .providers.base import ProviderSession, project_identity
 from .providers.claude import ClaudeProvider
 from .providers.codex import CodexProvider
-from .rollouts import RolloutDamaged, open_rollout, readable_in_place, stat_rollout
+from .rollouts import (
+    ZSTD_NEEDED,
+    RolloutDamaged,
+    is_compressed,
+    open_rollout,
+    stat_rollout,
+    stored_at,
+)
 from .subagents import resolve_subagents_dir
 from .utils import PrefixId
 
@@ -719,7 +726,7 @@ def _rg_path() -> Optional[str]:
 # this leaves generous headroom for the command itself and the environment.
 _ARGV_BUDGET = 400_000
 
-# Decoded bytes handed to rg per write when a compressed rollout is piped in.
+# Decoded bytes handed to rg per write when a damaged rollout is piped in.
 _PIPE_CHUNK = 1 << 17
 
 
@@ -732,10 +739,10 @@ class RgScanner:
     rust regex engine rejects, or an I/O failure mid-scan whose partial output
     can't be trusted as a superset).
 
-    Compressed rollouts are decoded here and piped to rg. `rg --search-zip`
-    would need a `zstd` binary on PATH, and without one it searches the
-    compressed bytes and reports "no match"; it also fails the whole scan over
-    one damaged file.
+    Compressed rollouts go through `rg --search-zip`, which runs the `zstd`
+    program. Without it rg searches the compressed bytes and reports "no match",
+    so a missing `zstd` is an error here. rg names the files that fail to unpack;
+    what is readable of each is decoded here and searched on its own.
     """
 
     def __init__(self, rg: str) -> None:
@@ -744,108 +751,108 @@ class RgScanner:
     def files_with_match(
         self, patterns: Sequence[str], files: Sequence[Path]
     ) -> set[Path]:
-        lines, piped = self._run(["--files-with-matches"], patterns, files)
-        hits = {Path(line) for line in lines if line}
-        hits.update(f for f, out in piped.items() if out)
-        return hits
+        return set(self._run(["--files-with-matches"], patterns, files))
 
     def lines_with_match(
         self, patterns: Sequence[str], files: Sequence[Path]
     ) -> dict[Path, list[int]]:
-        """{file: byte offsets where its matching lines start}.
+        """{file: byte offset of each matching line} — one offset per line.
 
-        `--max-columns 1` replaces every (always longer) JSONL line with an
-        omission notice, so output stays one short row per matching line no
+        `--max-columns 1` drops the line text from rg's output: transcript lines
+        run to megabytes, and only the offset is needed. rg still matches, no
         matter how large the line is; `--byte-offset` without `--only-matching`
         reports the line's start, which is where the parser seeks.
         """
-        hits: dict[Path, list[int]] = {}
-        flags = ["--byte-offset", "--null", "--no-heading", "--with-filename",
-                 "--max-columns", "1"]
-        lines, piped = self._run(flags, patterns, files)
-        rows = [(Path(path), rest) for path, sep, rest in
-                (line.partition("\0") for line in lines) if sep]
-        rows += [(f, line.partition("\0")[2]) for f, out in piped.items() for line in out]
-        for path, rest in rows:
-            offset, _, _ = rest.partition(":")
-            if offset.isdigit():
-                hits.setdefault(path, []).append(int(offset))
-        return hits
+        flags = ["--byte-offset", "--no-heading", "--with-filename", "--max-columns", "1"]
+        return self._run(flags, patterns, files)
 
     def _run(
         self, flags: list[str], patterns: Sequence[str], files: Sequence[Path]
-    ) -> tuple[list[str], dict[Path, list[str]]]:
-        """rg's stdout lines over `files`: plain files together, compressed each."""
-        out: list[str] = []
+    ) -> dict[Path, list[int]]:
+        """{file: offsets rg printed for it, if `flags` ask for any}, for files that match."""
         if not files or not patterns:
-            return out, {}
-        # Asked of the disk, not the name: a rollout listed as plain may have been
-        # compressed since, and rg fails a whole batch over one missing file.
-        plain: list[Path] = []
-        piped: list[Path] = []
-        for f in files:
-            (plain if readable_in_place(f) else piped).append(f)
+            return {}
 
-        base = [self._rg, *flags, "--ignore-case", "--no-messages", "--no-config"]
+        # --text: otherwise one NUL byte makes rg stop at the file's first match
+        # and print a sentence in place of the offsets.
+        command = [self._rg, *flags, "--null", "--text", "--ignore-case", "--no-config"]
         for p in patterns:
-            base += ["--regexp", p]
-        base.append("--")
+            command += ["--regexp", p]
 
-        def run(batch: list[str]) -> None:
-            if not batch:
-                return
-            try:
-                proc = subprocess.run(
-                    base + batch,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=300,
-                )
-            except OSError as e:
-                raise ScannerError(str(e))
-            except subprocess.SubprocessError as e:
-                raise ScannerError(f"rg failed: {type(e).__name__}")
-            if proc.returncode not in (0, 1):
-                raise ScannerError(f"rg exited {proc.returncode}")
-            out.extend(proc.stdout.splitlines())
+        # Asked of the disk, not the name: a rollout may have switched between plain
+        # and compressed since it was listed, and rg fails a batch over a missing file.
+        # Several listed paths can lead to one file, which rg must be given once.
+        listed: dict[str, list[Path]] = {}
+        for f in dict.fromkeys(files):
+            listed.setdefault(str(stored_at(f)), []).append(f)
+        plain = [name for name in listed if not is_compressed(Path(name))]
+        compressed = [name for name in listed if is_compressed(Path(name))]
 
-        batch: list[str] = []
-        size = 0
-        for f in plain:
-            s = str(f)
-            batch.append(s)
-            size += len(s) + 1
-            if size >= _ARGV_BUDGET:
-                run(batch)
-                batch, size = [], 0
-        run(batch)
-        return out, self._run_piped([*base, "-"], piped)
+        found: dict[Path, list[int]] = {}
+
+        def keep(rows: Iterable[tuple[str, int | None]]) -> None:
+            for name, offset in rows:
+                for f in listed.get(name, ()):
+                    offsets = found.setdefault(f, [])
+                    if offset is not None:
+                        offsets.append(offset)
+
+        if compressed:
+            _require_zstd()
+            # A rejected pattern exits like a damaged file, so rule it out first.
+            code, _, _ = self._call([*command, "--", "-"])
+            if code not in (0, 1):
+                raise ScannerError(f"rg exited {code}")
+        for batch in _batches(plain):
+            code, output, _ = self._call([*command, "--", *batch])
+            if code not in (0, 1):
+                raise ScannerError(f"rg exited {code}")
+            keep(_rows(output))
+        for batch in _batches(compressed):
+            code, output, errors = self._call([*command, "--search-zip", "--", *batch])
+            failed = _failed_files(errors, batch) if code == 2 else set()
+            if code not in (0, 1) and not failed:
+                raise ScannerError(f"rg exited {code}")
+            keep(row for row in _rows(output) if row[0] not in failed)
+            for name in failed:
+                output = self._search_readable_part([*command, "--", "-"], Path(name))
+                keep((name, offset) for _, offset in _rows(output))
+        return found
 
     @staticmethod
-    def _run_piped(command: list[str], files: Sequence[Path]) -> dict[Path, list[str]]:
-        """{file: rg's stdout lines} with each file's decoded bytes on rg's stdin."""
+    def _call(command: list[str]) -> tuple[int, str, str]:
+        """rg's exit status, output and errors, with nothing on its stdin.
 
-        def scan(path: Path) -> tuple[list[str], bool]:
-            damaged = False
-            try:
-                stream = open_rollout(path)
-            except FileNotFoundError:
-                return [], False  # deleted since it was listed
+        The errors can quote the patterns, so they must not be logged.
+        """
+        try:
+            proc = subprocess.run(
+                command, stdin=subprocess.DEVNULL, capture_output=True, timeout=300
+            )
+        except OSError as e:
+            raise ScannerError(str(e))
+        except subprocess.SubprocessError as e:
+            raise ScannerError(f"rg failed: {type(e).__name__}")
+        return proc.returncode, os.fsdecode(proc.stdout), os.fsdecode(proc.stderr)
+
+    @staticmethod
+    def _search_readable_part(command: list[str], path: Path) -> str:
+        """rg's output for one rollout, decoded here as far as it can be."""
+        try:
             # rg's output goes to a file so that neither side can block the other.
-            with stream, tempfile.TemporaryFile() as found:
+            with open_rollout(path) as stream, tempfile.TemporaryFile() as output:
                 rg = subprocess.Popen(
-                    command, stdin=subprocess.PIPE, stdout=found, stderr=subprocess.PIPE
+                    command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL
                 )
                 assert rg.stdin is not None
                 try:
-                    # read1: a full-size read would drop the good bytes before damage.
+                    # read1, so the text before the damage is searched, not discarded.
                     while chunk := stream.read1(_PIPE_CHUNK):  # type: ignore[attr-defined]
                         rg.stdin.write(chunk)
                 except RolloutDamaged:
-                    damaged = True
+                    report_damaged(path)
                 except BrokenPipeError:
-                    pass  # rg stopped at its first match, or rejected the pattern
+                    pass  # rg stopped at its first match
                 except BaseException:
                     rg.kill()
                     raise
@@ -853,26 +860,58 @@ class RgScanner:
                     rg.communicate()
                 if rg.returncode not in (0, 1):
                     raise ScannerError(f"rg exited {rg.returncode}")
-                found.seek(0)
-                return found.read().decode(errors="replace").splitlines(), damaged
+                output.seek(0)
+                return os.fsdecode(output.read())
+        except FileNotFoundError:
+            return ""  # deleted since it was listed
+        except OSError as e:
+            raise ScannerError(str(e))
 
-        hits: dict[Path, list[str]] = {}
-        if not files:
-            return hits
-        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
-            try:
-                for path, (lines, damaged) in zip(files, pool.map(scan, files)):
-                    if damaged:
-                        report_damaged(path)
-                    if lines:
-                        hits[path] = lines
-            except OSError as e:
-                pool.shutdown(cancel_futures=True)
-                raise ScannerError(str(e))
-            except ScannerError:
-                pool.shutdown(cancel_futures=True)
-                raise
-        return hits
+
+def _require_zstd() -> None:
+    """Fail the call unless `zstd` runs: a broken one would go as unnoticed as none."""
+    try:
+        works = subprocess.run(
+            ["zstd", "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        works = False
+    if not works:
+        raise ToolError(ZSTD_NEEDED)
+
+
+# A filename, then the offset when offsets were asked for. The filename comes first
+# because it may hold anything but NUL, line breaks included.
+_ROW = re.compile(r"([^\0]*)\0(?:(\d+):[^\n]*\n)?")
+
+
+def _rows(output: str) -> Iterator[tuple[str, int | None]]:
+    for name, offset in _ROW.findall(output):
+        yield name, int(offset) if offset else None
+
+
+def _failed_files(errors: str, batch: Sequence[str]) -> set[str]:
+    """The files rg's messages are about; none if any message is about something else."""
+    failed = set()
+    for message in re.split(r"^rg: ", errors, flags=re.MULTILINE)[1:]:
+        name = re.match(r".*?\.jsonl\.zst(?=: )", message, re.DOTALL)
+        if name is None:
+            return set()
+        failed.add(name[0])
+    return failed if failed <= set(batch) else set()
+
+
+def _batches(paths: Sequence[str]) -> Iterator[list[str]]:
+    batch: list[str] = []
+    size = 0
+    for path in paths:
+        batch.append(path)
+        size += len(path) + 1
+        if size >= _ARGV_BUDGET:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
 
 
 class PyScanner:

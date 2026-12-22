@@ -26,6 +26,11 @@ from cc_explorer.records import SearchRecords
 from cc_explorer.resolve import NotHere
 from cc_explorer.responses import SearchProjectsResponse
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 PROJECT = "/work/example"
 CLONE = "/elsewhere/example"
 BOTH = "aaaaaaaa-1111-4222-8333-444444444444"  # Claude, synced to both machines
@@ -100,7 +105,8 @@ class Machines:
         ssh.write_text(
             '#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\n'
             'case "$1" in\n'
-            f'  there|copy) unset XDG_STATE_HOME; export HOME={self.there} CC_EXPLORER_REMOTE=1;;\n'
+            f'  there|copy) unset XDG_STATE_HOME; export HOME={self.there} CC_EXPLORER_REMOTE=1 '
+            f'PATH={self.there}/bin:$PATH;;\n'
             '  old) exec ' + sys.executable + f' {root}/old.py;;\n'
             '  *) echo "ssh: connect to host $1: No route to host" >&2; exit 255;;\nesac\n'
             'exec sh -c "$2"\n'
@@ -330,6 +336,25 @@ def test_unreadable_history_on_another_machine_is_reported(machines):
     assert "1 chat(s) on" in warning and "could not be read" in warning
     assert found["total_hits"] == 7
     assert good["total_hits"] == 2 and "missing_history" not in good
+
+
+def test_a_machine_that_cannot_run_zstd_says_so(machines):
+    path = _codex(machines.there, GONE, {9: "compressed needle"})
+    path.with_name(path.name + ".zst").write_bytes(zstd.compress(path.read_bytes()))
+    path.unlink()
+    broken = machines.there / "bin/zstd"
+    broken.parent.mkdir()
+    broken.write_text("#!/bin/sh\nexit 127\n")
+    broken.chmod(0o755)
+    [found, named] = machines.call(
+        ("search_projects", {"patterns": ["needle"]}),
+        ("search_projects", {"patterns": ["needle"], "host": "there"}),
+    )
+    [warning] = found["missing_history"]
+    assert "there could not run the `zstd` program" in warning
+    assert "these results do not include Codex chats from there" in warning
+    assert found["total_hits"] == 3
+    assert "there could not run the `zstd` program" in named
 
 
 def test_a_project_without_chats_is_not_a_search_without_matches(machines):

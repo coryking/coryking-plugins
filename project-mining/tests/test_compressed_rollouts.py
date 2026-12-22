@@ -14,7 +14,7 @@ import pytest
 from fastmcp.exceptions import ToolError
 
 from cc_explorer import corpus as corpus_mod
-from cc_explorer.corpus import PyScanner, RgScanner
+from cc_explorer.corpus import PyScanner, RgScanner, ScannerError
 from cc_explorer.mcp_server import mcp
 from cc_explorer.parser import collect_parser_diagnostics, load_transcript
 from cc_explorer.providers.codex import CodexProvider
@@ -186,13 +186,98 @@ def test_every_operation_answers_the_same(home, monkeypatch, use_rg, compressed)
 
 
 @needs_rg
-def test_search_needs_no_zstd_binary(home, monkeypatch, tmp_path) -> None:
-    """rg --search-zip without `zstd` on PATH reports 'no match' instead of failing."""
-    rg = shutil.which("rg")
-    _compress(_path(home, OTHER))
+@pytest.mark.parametrize("broken", [None, "#!/bin/sh\nexit 127\n", "\0not a program"])
+def test_search_fails_without_a_working_zstd_program(home, monkeypatch, tmp_path, broken) -> None:
+    """rg --search-zip would report 'no match' for text it never read."""
+    scanner = RgScanner(shutil.which("rg"))
+    if broken:
+        (tmp_path / "zstd").write_text(broken)
+        (tmp_path / "zstd").chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
-    scanner = RgScanner(rg)
-    assert scanner.files_with_match(["green"], [_zst(_path(home, OTHER))])
+    monkeypatch.setattr(corpus_mod, "_rg_path", lambda: scanner._rg)
+    assert scanner.files_with_match(["green"], [_path(home, OTHER)])
+    _compress(_path(home, OTHER))
+    with pytest.raises(ToolError, match="zstd"):
+        scanner.files_with_match(["green"], [_zst(_path(home, OTHER))])
+    for tool, arguments in [
+        ("search_projects", {"patterns": ["absent"]}),
+        ("search_projects", {"patterns": ["absent"], "errors_only": True}),
+        ("survey_failures", {}),
+    ]:
+        with pytest.raises(ToolError, match="Install zstd"):
+            _call(tool, **arguments)
+
+
+@needs_rg
+def test_a_damaged_rollout_does_not_hide_the_others(home, tmp_path, monkeypatch) -> None:
+    files = []
+    for n in range(9):
+        path = tmp_path / f"rollout-2026-08-27T12-00-00-{n:032d}.jsonl"
+        path.write_bytes(_say(n, "assistant", "green"))
+        files.append(_damaged(path, "truncated") if n in (2, 7) else _compress(path))
+    gone = tmp_path / "rollout-gone.jsonl.zst"
+    scanner = RgScanner(shutil.which("rg"))
+    assert scanner.files_with_match(["green"], [*files, gone]) == set(files)
+
+    calls = []
+    real_call = scanner._call
+    monkeypatch.setattr(scanner, "_call", lambda command: calls.append(1) or real_call(command))
+    with collect_parser_diagnostics() as diagnostics:
+        found = scanner.lines_with_match(["green"], [*files, gone])
+    assert found == {f: [0] for f in files}
+    assert diagnostics.damaged == {files[2].resolve(), files[7].resolve()}
+    assert len(calls) == 2  # the pattern check and one pass, however many are damaged
+
+
+@needs_rg
+def test_an_unexplained_rg_failure_is_not_an_answer(home, monkeypatch) -> None:
+    compressed = _compress(_path(home, OTHER))
+    scanner = RgScanner(shutil.which("rg"))
+    real_call = scanner._call
+    for code, errors in [(-9, ""), (2, ""), (2, f"rg: {compressed}: bad\nrg: out of memory\n")]:
+        monkeypatch.setattr(scanner, "_call", lambda command: (
+            (code, "", errors) if "--search-zip" in command else real_call(command)))
+        with pytest.raises(ScannerError):
+            scanner.files_with_match(["green"], [compressed])
+
+
+@needs_rg
+@pytest.mark.parametrize("compressed", [True, False])
+def test_paths_that_lead_to_one_file_each_get_its_matches_once(home, compressed) -> None:
+    plain = _path(home, OTHER)
+    if compressed:
+        _compress(plain)
+    listed = [plain, _zst(plain), plain]
+    scanner = RgScanner(shutil.which("rg"))
+    assert scanner.files_with_match(["green"], listed) == set(listed)
+    found = scanner.lines_with_match(["green"], listed)
+    assert found.keys() == set(listed)
+    assert all(len(offsets) == 1 for offsets in found.values())
+
+
+@needs_rg
+@pytest.mark.parametrize("compressed", [True, False])
+def test_unusual_filenames_and_nul_bytes_do_not_lose_matches(home, tmp_path, compressed) -> None:
+    lines = [b"nul \0 here\n", b"green\n", b"\0green\n", b"none\n", b"green\n"]
+    offsets = [sum(map(len, lines[:n])) for n in (1, 2, 4)]
+    files = []
+    for name in (b"line\nbreak", "next\x85line \u2028".encode(), b"not utf-8 \xff", b"rg: x: y"):
+        path = tmp_path / os.fsdecode(name + b".jsonl")
+        try:
+            path.write_bytes(b"".join(lines))
+        except OSError:  # macOS refuses names that are not UTF-8
+            continue
+        files.append(_compress(path) if compressed else path)
+    scanner = RgScanner(shutil.which("rg"))
+    assert scanner.files_with_match(["green"], files) == set(files)
+    assert scanner.lines_with_match(["green"], files) == {f: offsets for f in files}
+
+
+@needs_rg
+def test_a_rejected_pattern_is_not_mistaken_for_damage(home) -> None:
+    compressed = _compress(_path(home, OTHER))
+    with pytest.raises(ScannerError):
+        RgScanner(shutil.which("rg")).files_with_match(["green(?=x)"], [compressed])
 
 
 @needs_rg
@@ -297,6 +382,16 @@ def test_damage_keeps_the_readable_part_and_is_reported(home, monkeypatch, use_r
     records, coverage = snapshot(path, home)
     assert len(records) == 4
     assert coverage.status == "partial" and "compressed_source_damaged" in coverage.reasons
+
+
+@needs_rg
+def test_a_chat_damaged_after_it_was_listed_is_reported_once(home) -> None:
+    listed = _path(home, OTHER)
+    _damaged(listed, "truncated")
+    with collect_parser_diagnostics() as diagnostics:
+        assert RgScanner(shutil.which("rg")).lines_with_match(["green"], [listed]).keys() == {listed}
+        load_transcript(listed)
+    assert len(diagnostics.damaged) == 1
 
 
 @pytest.mark.parametrize("data", [b"", b"junk", zstd.compress(b"x" * 99)[:9]])
