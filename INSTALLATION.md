@@ -36,7 +36,7 @@ Start a new Claude Code session after installation.
 
 ## Requirements and first use
 
-The history tools in project-mining use `uv` to run a Python 3.11+ MCP server. `uv` must be available in the execution environment. The other plugins primarily provide skills and agent workflows; their required tools depend on the task.
+The history tools in project-mining use `uv` to run a Python 3.11+ MCP server. `uv` must be available in the execution environment. Searching Codex history also needs the `zstd` program (`brew install zstd` or `apt install zstd`), because Codex compresses chats it has not used for about a week; without it, a search that reaches one fails and says so. The other plugins primarily provide skills and agent workflows; their required tools depend on the task.
 
 By default, cc-explorer reads the Claude Code and Codex records on the machine running its server. To also read another store of Codex-format rollouts, such as an app that keeps its agent transcripts that way, set `CC_EXPLORER_CODEX_HOMES` to its folder (a path list) in the server's environment.
 

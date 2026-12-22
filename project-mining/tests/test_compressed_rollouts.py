@@ -14,7 +14,7 @@ import pytest
 from fastmcp.exceptions import ToolError
 
 from cc_explorer import corpus as corpus_mod
-from cc_explorer.corpus import PyScanner, RgScanner
+from cc_explorer.corpus import PyScanner, RgScanner, ScannerError
 from cc_explorer.mcp_server import mcp
 from cc_explorer.parser import collect_parser_diagnostics, load_transcript
 from cc_explorer.providers.codex import CodexProvider
@@ -186,13 +186,44 @@ def test_every_operation_answers_the_same(home, monkeypatch, use_rg, compressed)
 
 
 @needs_rg
-def test_search_needs_no_zstd_binary(home, monkeypatch, tmp_path) -> None:
-    """rg --search-zip without `zstd` on PATH reports 'no match' instead of failing."""
-    rg = shutil.which("rg")
-    _compress(_path(home, OTHER))
+def test_search_fails_without_the_zstd_program(home, monkeypatch, tmp_path) -> None:
+    """rg --search-zip would report 'no match' for text it never read."""
+    scanner = RgScanner(shutil.which("rg"))
     monkeypatch.setenv("PATH", str(tmp_path))
-    scanner = RgScanner(rg)
-    assert scanner.files_with_match(["green"], [_zst(_path(home, OTHER))])
+    assert scanner.files_with_match(["green"], [_path(home, OTHER)])
+    _compress(_path(home, OTHER))
+    with pytest.raises(ToolError, match="zstd"):
+        scanner.files_with_match(["green"], [_zst(_path(home, OTHER))])
+
+
+@needs_rg
+def test_a_damaged_rollout_does_not_hide_the_others(home, tmp_path) -> None:
+    files = []
+    for n in range(9):
+        path = tmp_path / f"rollout-2026-08-27T12-00-00-{n:032d}.jsonl"
+        path.write_bytes(_say(n, "assistant", "green"))
+        files.append(_damaged(path, "truncated") if n in (2, 7) else _compress(path))
+    gone = tmp_path / "rollout-gone.jsonl.zst"
+    scanner = RgScanner(shutil.which("rg"))
+    assert scanner.files_with_match(["green"], [*files, gone]) == set(files)
+    assert scanner.lines_with_match(["green"], [*files, gone]) == {f: [0] for f in files}
+
+
+@needs_rg
+@pytest.mark.parametrize("compressed", [True, False])
+def test_a_file_shared_by_several_chats_is_scanned_once(home, compressed) -> None:
+    path = _path(home, OTHER)
+    if compressed:
+        path = _compress(path)
+    [offsets] = RgScanner(shutil.which("rg")).lines_with_match(["green"], [path, path]).values()
+    assert len(offsets) == 1
+
+
+@needs_rg
+def test_a_rejected_pattern_is_not_mistaken_for_damage(home) -> None:
+    compressed = _compress(_path(home, OTHER))
+    with pytest.raises(ScannerError):
+        RgScanner(shutil.which("rg")).files_with_match(["green(?=x)"], [compressed])
 
 
 @needs_rg

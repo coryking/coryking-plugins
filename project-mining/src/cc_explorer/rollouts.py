@@ -72,15 +72,19 @@ def _resolve(path: Path, use: Callable[[Path], T]) -> T:
     return use(plain)
 
 
-def readable_in_place(path: Path) -> bool:
-    """Whether another program can read `path` itself as JSONL right now.
+def stored_at(path: Path) -> Path:
+    """The file that holds this rollout right now, for a program that opens it itself.
 
-    A path that is gone with no compressed copy counts: that is the reader's
-    error to report.
+    `path` unchanged when the rollout is gone: that is the reader's error to report.
     """
-    return not is_compressed(path) and (
-        path.exists() or not path.with_name(path.name + _ZST).exists()
-    )
+    def present(candidate: Path) -> Path:
+        candidate.stat()
+        return candidate
+
+    try:
+        return _resolve(path, present)
+    except FileNotFoundError:
+        return path
 
 
 def stat_rollout(path: Path) -> os.stat_result:
