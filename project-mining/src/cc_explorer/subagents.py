@@ -445,6 +445,8 @@ def discover_subagents(
             target = by_tool_use[af.tool_use_id]
         elif af.agent_id in by_agent_id:
             target = by_agent_id[af.agent_id]
+        if target is not None and id(target) in matched:
+            target = None  # a second agent for one dispatch is an agent of its own
 
         if target is not None:
             if not target.agent_id:

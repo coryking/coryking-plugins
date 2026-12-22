@@ -540,7 +540,8 @@ def _note_other_copies(shown: Path, others: Iterable[Path], what: str = "chat") 
     others are named here. A copy that adds nothing is not worth a sentence.
     """
     here = socket.gethostname().split(".")[0]
-    host = f", host={here!r}" if os.environ.get(ANSWERING) else ""
+    asked_as = os.environ.get(ANSWERING)  # "1" from a version that didn't say
+    host = f", host={asked_as!r}" if asked_as and asked_as != "1" else ""
     for other in others:
         if extra := entries_only_in(other, shown):
             coverage.note(
@@ -549,6 +550,23 @@ def _note_other_copies(shown: Path, others: Iterable[Path], what: str = "chat") 
                 f"browse_session(session={str(other)!r}{host}).",
                 logged=False,
             )
+
+
+def _holding(refs: Iterable[SessionRef], agent_path: Path) -> SessionRef | None:
+    """The copy of a session in whose directory this agent's transcript is."""
+    copies = (copy for ref in refs for copy in (ref, *ref.copies))
+    return next((c for c in copies if c.path.with_suffix("") in agent_path.parents), None)
+
+
+def _files_of_agent(refs: Iterable[SessionRef], path: Path) -> list[Path]:
+    """Every file of the agent one of whose files is `path`, that one first."""
+    files = next(
+        files
+        for ref in refs
+        for files in agent_file_copies(ref.held_at)
+        if any(file.path == path for file in files)
+    )
+    return [path, *(file.path for file in files if file.path != path)]
 
 
 def _find_copy(
@@ -565,7 +583,7 @@ def _find_copy(
         if agent_id:
             for files in agent_file_copies(ref.held_at):
                 if file := next((f for f in files if f.path == path), None):
-                    return ref, file
+                    return _holding([ref], path) or ref, file
         for copy in (ref, *ref.copies):
             if copy.path == path:
                 others = tuple(c for c in (replace(ref, copies=()), *ref.copies) if c.path != path)
@@ -597,18 +615,11 @@ def _resolve_browsable_artifact(
     # (`<encoded>/<id>/subagents/agent-*.jsonl`). Match on that session dir, not
     # `r.path.parent` (the encoded PROJECT dir), which every session in the project
     # shares — so we surface the holding session's own project AND worktree.
-    copies = [copy for ref in corpus.refs for copy in (ref, *ref.copies)]
-    holding = next((c for c in copies if c.path.with_suffix("") in path.parents), None)
-    files = next(
-        files
-        for ref in corpus.refs
-        for files in agent_file_copies(ref.held_at)
-        if any(file.path == path for file in files)
-    )
+    holding = _holding(corpus.refs, path)
     return (
         PrefixId(full_id),
         path,
-        [file.path for file in files if file.path != path],
+        _files_of_agent(corpus.refs, path)[1:],
         holding.project_path if holding else None,
         holding.worktree if holding else None,
     )
@@ -2063,6 +2074,17 @@ def _resolve_artifact_for_rewind(
     _, kind, full_id, path = resolve_artifacts([src_id], corpus.refs)[0]
     if not kind or path is None:
         raise ToolError(f"No session or subagent matching: {src_id}")
+    files = (
+        _files_of_agent(corpus.refs, path)
+        if kind == "subagent"
+        else next(r.held_at for r in corpus.refs if r.path == path)
+    )
+    for other in files[1:]:
+        if other.exists():
+            coverage.note(
+                f"Warning: this rewinds {path} only. Its copy at {other} is unchanged.",
+                logged=False,
+            )
     return (kind, full_id, path)
 
 
@@ -2182,7 +2204,7 @@ def delete_conversions(
                 f"session ({current!r}): {e}. "
                 f"Pass explicit ids instead of relying on the sweep."
             ) from e
-        for af in collect_agent_files(resolve_subagents_dir(holding.path)):
+        for af in [file for files in agent_file_copies(holding.held_at) for file in files]:
             if not af.is_conversion_artifact:
                 continue
             if growth_exceeded(af.path):
@@ -2212,17 +2234,19 @@ def delete_conversions(
             # Sessions are never deletable here — even tagged ones.
             refused.append(RefusedDeletion(id=raw_id, reason=_REFUSE_SESSION))
             continue
-        # subagent
-        if not is_conversion_artifact(path):
+        # subagent, with its files in any copies of the session
+        files = _files_of_agent(corpus.refs, path)
+        if not all(map(is_conversion_artifact, files)):
             refused.append(RefusedDeletion(id=raw_id, reason=_REFUSE_NOT_CONVERSION))
             continue
         # force overrides the growth guard, and only here — the caller named this
         # exact artifact, so "someone may depend on it" is their call to make.
-        if not force and growth_exceeded(path):
+        if not force and any(map(growth_exceeded, files)):
             refused.append(RefusedDeletion(id=raw_id, reason=_REFUSE_GROWTH))
             continue
-        delete_agent_conversion(path)
-        deleted.append(DeletedConversion(id=full_id, kind="subagent", path=str(path)))
+        for file in files:
+            delete_agent_conversion(file)
+            deleted.append(DeletedConversion(id=full_id, kind="subagent", path=str(file)))
 
     return DeleteConversionsResponse(deleted=deleted, refused=refused)
 

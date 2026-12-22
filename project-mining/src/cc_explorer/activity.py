@@ -56,8 +56,9 @@ from .models import (
     UserOrigin,
     substantive_human_text,
 )
-from .corpus import resolve_projects
-from .parser import load_conversations, load_transcript
+from .corpus import Corpus
+from .parser import load_transcript
+from .providers import Harness
 from .search import session_title
 from .subagents import agent_file_copies, resolve_subagents_dir
 
@@ -292,11 +293,9 @@ def build_activity_timeline(
         return labels[b].strftime("%m-%d %H:%M")
 
     # ------------------------------------------------------------------ scan
-    proj_paths = resolve_projects(projects)
     # Per-session record built up during the walk. sid (8-char) -> record dict.
     records: dict[str, dict[str, Any]] = {}
     grid: dict[str, dict[int, list[int]]] = {}  # sid -> {bucket: [human, agent]}
-    seen: set[str] = set()
 
     # mtime pruning: transcripts are append-only, so a file whose mtime is
     # before the window start cannot contain an in-window entry — skip its
@@ -312,111 +311,107 @@ def build_activity_timeline(
         except OSError:
             return True
 
-    for proj_path in proj_paths:
-        proj_name = Path(proj_path).name
-        for full_uuid, ref in load_conversations(proj_path).items():
-            uuid = full_uuid.full
-            if uuid in seen:
+    for ref in Corpus.discover(projects, [Harness.claude.value]).refs:
+        proj_name = Path(ref.project_path).name
+        uuid = ref.session_id.full
+
+        # Skip the session only when the main transcript AND every agent
+        # body predate the window — a background agent can outlive its
+        # parent's last write, so the parent alone doesn't decide. This is
+        # a stat-only walk: collect_agent_files reads each agent's
+        # meta.json/provenance, so only survivors pay for it. The raw walk
+        # includes conversion artifacts, so a fresh one keeps its (stale)
+        # session alive here — the scan below then finds no in-window
+        # activity and drops it, so pruning still errs safe.
+        held_at = ref.held_at
+        if all(map(_stale, held_at)) and all(
+            _stale(p)
+            for path in held_at
+            for p in resolve_subagents_dir(path).rglob("agent-*.jsonl")
+        ):
+            continue
+
+        # Conversion artifacts are skipped from the fold — they preserve
+        # original timestamps and would double-count the source's history
+        # as the parent's agent activity.
+        agent_files = [
+            files
+            for files in agent_file_copies(held_at)
+            if not files[0].is_conversion_artifact
+        ]
+
+        scan = _scan(ref.path, lo, hi, bucket_s, held_at[1:])
+        if scan is None:
+            continue
+
+        # Fold subagents: their agent activity unions into the parent, their
+        # internal human turns become parent agent work, their turn_min adds.
+        n_sub = 0
+        for af, *others in agent_files:
+            if all(_stale(file.path) for file in (af, *others)):
+                continue  # append-only: no in-window entries possible
+            cs = _scan(af.path, lo, hi, bucket_s, [file.path for file in others])
+            if cs is None or not _has_activity(cs):
                 continue
+            n_sub += 1
+            for b, reqs in cs.agent_req.items():
+                scan.agent_req[b] |= reqs
+            for b, n in cs.human.items():
+                scan.agent_req[b].add(f"subh_{af.agent_id[:8]}_{b}")
+            scan.turn_ms += cs.turn_ms
 
-            # Skip the session only when the main transcript AND every agent
-            # body predate the window — a background agent can outlive its
-            # parent's last write, so the parent alone doesn't decide. This is
-            # a stat-only walk: collect_agent_files reads each agent's
-            # meta.json/provenance, so only survivors pay for it. The raw walk
-            # includes conversion artifacts, so a fresh one keeps its (stale)
-            # session alive here — the scan below then finds no in-window
-            # activity and drops it, so pruning still errs safe.
-            held_at = [ref.path, *(copy.path for copy in ref.copies)]
-            if all(map(_stale, held_at)) and all(
-                _stale(p)
-                for path in held_at
-                for p in resolve_subagents_dir(path).rglob("agent-*.jsonl")
-            ):
-                continue
+        active = sorted(set(scan.human) | set(scan.agent_req))
+        if not active:
+            continue
+        sid = uuid[:8]
 
-            # Conversion artifacts are skipped from the fold — they preserve
-            # original timestamps and would double-count the source's history
-            # as the parent's agent activity.
-            agent_files = [
-                files
-                for files in agent_file_copies(held_at)
-                if not files[0].is_conversion_artifact
-            ]
+        grid[sid] = {
+            b: [scan.human.get(b, 0), len(scan.agent_req.get(b, ()))]
+            for b in active
+        }
 
-            scan = _scan(ref.path, lo, hi, bucket_s, held_at[1:])
-            if scan is None:
-                continue
+        # entrypoint / headless / title need the parsed entries; reuse cache.
+        entries = load_transcript(ref.path)
+        entrypoint, headless = _entrypoint(entries)
+        title = session_title(entries)
 
-            # Fold subagents: their agent activity unions into the parent, their
-            # internal human turns become parent agent work, their turn_min adds.
-            n_sub = 0
-            for af, *others in agent_files:
-                if all(_stale(file.path) for file in (af, *others)):
-                    continue  # append-only: no in-window entries possible
-                cs = _scan(af.path, lo, hi, bucket_s, [file.path for file in others])
-                if cs is None or not _has_activity(cs):
-                    continue
-                n_sub += 1
-                for b, reqs in cs.agent_req.items():
-                    scan.agent_req[b] |= reqs
-                for b, n in cs.human.items():
-                    scan.agent_req[b].add(f"subh_{af.agent_id[:8]}_{b}")
-                scan.turn_ms += cs.turn_ms
+        human_turns = sum(scan.human.values())
+        agent_turns = sum(len(v) for v in scan.agent_req.values())
+        human_buckets = sum(1 for b in active if scan.human.get(b))
+        agent_only_buckets = sum(
+            1 for b in active if not scan.human.get(b) and scan.agent_req.get(b)
+        )
 
-            active = sorted(set(scan.human) | set(scan.agent_req))
-            if not active:
-                continue
-            seen.add(uuid)
-            sid = uuid[:8]
-
-            grid[sid] = {
-                b: [scan.human.get(b, 0), len(scan.agent_req.get(b, ()))]
-                for b in active
-            }
-
-            # entrypoint / headless / title need the parsed entries; reuse cache.
-            entries = load_transcript(ref.path)
-            entrypoint, headless = _entrypoint(entries)
-            title = session_title(entries)
-
-            human_turns = sum(scan.human.values())
-            agent_turns = sum(len(v) for v in scan.agent_req.values())
-            human_buckets = sum(1 for b in active if scan.human.get(b))
-            agent_only_buckets = sum(
-                1 for b in active if not scan.human.get(b) and scan.agent_req.get(b)
-            )
-
-            records[sid] = {
-                "id": sid,
-                "project": proj_name,
-                "headless": headless,
-                "entrypoint": entrypoint,
-                "team": scan.team,
-                "team_role": scan.team_role,
-                "model": (scan.models.most_common(1)[0][0] if scan.models else None),
-                "branches": scan.branches,
-                "start": day_label(active[0]),
-                "end": day_label(active[-1]),
-                "human_turns": human_turns,
-                "agent_turns": agent_turns,
-                "amplification": (
-                    round(agent_turns / human_turns, 1) if human_turns else None
-                ),
-                "n_sub": n_sub,
-                "turn_min": round(scan.turn_ms / 60000),
-                "human_active_min": human_buckets * bucket_minutes,
-                "agent_only_min": agent_only_buckets * bucket_minutes,
-                "interrupts": scan.interrupts,
-                "title": title,
-                "opening": (
-                    _collapse(scan.first_human, 300) if scan.first_human else None
-                ),
-                "closing": (
-                    _collapse(scan.last_human, 200) if scan.last_human else None
-                ),
-                "summary": scan.summary,
-            }
+        records[sid] = {
+            "id": sid,
+            "project": proj_name,
+            "headless": headless,
+            "entrypoint": entrypoint,
+            "team": scan.team,
+            "team_role": scan.team_role,
+            "model": (scan.models.most_common(1)[0][0] if scan.models else None),
+            "branches": scan.branches,
+            "start": day_label(active[0]),
+            "end": day_label(active[-1]),
+            "human_turns": human_turns,
+            "agent_turns": agent_turns,
+            "amplification": (
+                round(agent_turns / human_turns, 1) if human_turns else None
+            ),
+            "n_sub": n_sub,
+            "turn_min": round(scan.turn_ms / 60000),
+            "human_active_min": human_buckets * bucket_minutes,
+            "agent_only_min": agent_only_buckets * bucket_minutes,
+            "interrupts": scan.interrupts,
+            "title": title,
+            "opening": (
+                _collapse(scan.first_human, 300) if scan.first_human else None
+            ),
+            "closing": (
+                _collapse(scan.last_human, 200) if scan.last_human else None
+            ),
+            "summary": scan.summary,
+        }
 
     # ------------------------------------------------------- timeline pivot
     # Invert grid (sid -> {bucket: cell}) into bucket -> {sid: cell} by walking

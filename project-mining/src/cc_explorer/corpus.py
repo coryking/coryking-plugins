@@ -31,13 +31,13 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Optional, Protocol, Sequence
+from typing import Callable, Iterable, Optional, Protocol, Sequence
 
 import orjson
 
 from . import logs
 from ._project_visibility import is_hidden_path
-from ._claude_paths import MAX_SANITIZED_LENGTH, _sanitize_path
+from ._claude_paths import encodes
 from .parser import best_copy_first, report_damaged
 from .providers import Harness, parse_harnesses, providers_for
 from .providers.base import ProviderSession, project_identity
@@ -174,15 +174,6 @@ class ProjectInfo:
     encoded_dirs: list[Path] = field(default_factory=list)
     chats: set[str] = field(default_factory=set)  # harness:session
     last_active: Optional[datetime] = None
-
-
-def encodes(directory_name: str, path: str) -> bool:
-    """Whether a `~/.claude/projects` directory name is the encoding of `path`."""
-    encoded = _sanitize_path(path)
-    if len(encoded) <= MAX_SANITIZED_LENGTH:
-        return directory_name == encoded
-    # The hash that ends a long name depends on the runtime that computed it.
-    return directory_name[:MAX_SANITIZED_LENGTH] == encoded[:MAX_SANITIZED_LENGTH]
 
 
 def _cwd_from_transcripts(jsonls: list[Path], scan_lines: int = 20) -> Optional[str]:
@@ -410,9 +401,29 @@ def _one_ref_each(sessions: Iterable[ProviderSession]) -> list[SessionRef]:
         )
     refs: list[SessionRef] = []
     for copies in held.values():
-        best, *others = best_copy_first(copies)
+        # Of equally good copies the main worktree's leads, whatever order the
+        # disk listed them in.
+        best, *others = best_copy_first(sorted(copies, key=lambda c: c.worktree is not None))
         refs.append(replace(best, copies=tuple(others)))
     return refs
+
+
+def _shown_within(refs: Iterable[SessionRef], in_scope: Callable[[SessionRef], bool]) -> list[SessionRef]:
+    """The refs in scope: those with any copy that is, shown as that copy.
+
+    The rest of its copies stay with it, so the caller still hears of them. When
+    all that is in scope is a session's agents, its best transcript is shown.
+    """
+    within = []
+    for ref in refs:
+        copies = [replace(ref, copies=()), *ref.copies]
+        scoped = [copy for copy in copies if in_scope(copy)]
+        if not scoped:
+            continue
+        shown = next((copy for copy in scoped if copy.path.exists()), copies[0])
+        others = tuple(copy for copy in copies if copy is not shown)
+        within.append(replace(shown, copies=others))
+    return within
 
 
 @dataclass
@@ -433,13 +444,22 @@ class Corpus:
         is one ref however many directories hold it, with the rest as `copies`.
         """
         selected_projects = resolve_projects(projects)
-        return cls(
-            _one_ref_each(
-                session
-                for provider in providers_for(harnesses)
-                for session in provider.discover_sessions(selected_projects)
-            )
+        refs = _one_ref_each(
+            session
+            for provider in providers_for(harnesses)
+            for session in provider.discover_sessions(selected_projects)
         )
+        if projects:
+            # The listing is already in scope; the copies it led to may not be.
+            def in_scope(copy: SessionRef) -> bool:
+                return copy.project_path in selected_projects
+
+            refs = [
+                shown
+                for ref in refs
+                for shown in (_shown_within([ref], in_scope) if ref.copies else [ref])
+            ]
+        return cls(refs)
 
     @classmethod
     def find(
@@ -459,6 +479,11 @@ class Corpus:
         Ids shorter than MIN_ID_LEN never match an agent; `resolve.py` raises the
         error about them.
         """
+        names = {p for p in projects or () if _is_project_name(p)}
+        paths = {settle_project(p) for p in projects or ()} - names
+        # A name covers every project that has it, and ~/projects/<name>.
+        paths |= {settle_project(str(Path.home() / "projects" / name)) for name in names}
+
         wanted = list(ids)
         found: list[ProviderSession] = []
         for provider in providers_for(harnesses):
@@ -467,7 +492,7 @@ class Corpus:
                 if agents and isinstance(provider, ClaudeProvider)
                 else []
             )
-            found += provider.find_sessions([*wanted, *holding])
+            found += provider.find_sessions([*wanted, *holding], sorted(paths))
             # A full id names one session, so no other harness has it.
             exact = {session.session_id.full for session in found}
             wanted = [i for i in wanted if i not in exact]
@@ -476,21 +501,9 @@ class Corpus:
         refs = _one_ref_each(found)
         if not projects:
             return cls(refs)
-        names = {p for p in projects if _is_project_name(p)}
-        paths = {settle_project(p) for p in projects} - names
-
-        def in_scope(ref: SessionRef) -> bool:
-            return ref.project_path in paths or Path(ref.project_path).name in names
-
-        # In scope if any copy is, and then shown as that copy, but the caller
-        # still hears of the others.
-        scoped = []
-        for ref in refs:
-            copies = [replace(ref, copies=()), *ref.copies]
-            if shown := next(filter(in_scope, copies), None):
-                others = tuple(copy for copy in copies if copy is not shown)
-                scoped.append(replace(shown, copies=others))
-        return cls(scoped)
+        return cls(_shown_within(
+            refs, lambda ref: ref.project_path in paths or Path(ref.project_path).name in names
+        ))
 
     def written_since(self, after: datetime) -> "Corpus":
         """Refs still being written at or after `after`, subagents included.

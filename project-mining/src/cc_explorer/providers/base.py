@@ -53,9 +53,14 @@ class TranscriptProvider(Protocol):
         """Every session in the projects, one entry per copy of it."""
         ...
 
-    def find_sessions(self, ids: Sequence[str]) -> list[ProviderSession]:
+    def find_sessions(
+        self, ids: Sequence[str], selected: Sequence[str] = ()
+    ) -> list[ProviderSession]:
         """The sessions with these ids or prefixes, in any project, straight from
-        disk: what `discover_sessions` would say of them, without the rest."""
+        disk: what `discover_sessions` would say of them, without the rest.
+
+        `selected` filters nothing. It is the project paths asked for, whose
+        history is known to be theirs even where it doesn't say so itself."""
         ...
 
     def load_transcript(self, paths: Sequence[Path]) -> list[TranscriptEntry]: ...

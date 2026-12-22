@@ -208,3 +208,12 @@ def _get_worktree_paths(cwd: str) -> list[str]:
 
 
 # ─── END VERBATIM COPY ───────────────────────────────────────────────────────
+
+
+def encodes(directory_name: str, path: str) -> bool:
+    """Whether a `~/.claude/projects` directory name is the encoding of `path`."""
+    encoded = _sanitize_path(path)
+    if len(encoded) <= MAX_SANITIZED_LENGTH:
+        return directory_name == encoded
+    # The hash that ends a long name depends on the runtime that computed it.
+    return directory_name[:MAX_SANITIZED_LENGTH] == encoded[:MAX_SANITIZED_LENGTH]

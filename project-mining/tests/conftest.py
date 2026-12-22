@@ -88,6 +88,14 @@ def session_info():
     )
 
 
+@pytest.fixture(autouse=True)
+def no_real_history(tmp_path_factory, monkeypatch):
+    """Keep tests off the transcripts of whoever runs them."""
+    home = tmp_path_factory.mktemp("no-history")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
+
+
 def serve_refs(monkeypatch, refs):
     """Make discovery and lookup both answer from these refs."""
     from cc_explorer.corpus import Corpus

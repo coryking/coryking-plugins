@@ -548,6 +548,24 @@ def first_timestamp(path: Path) -> Optional[datetime]:
     return None
 
 
+def is_message(entry: Optional[TranscriptEntry]) -> bool:
+    """Whether someone said or did something in this entry; a chat with none is empty."""
+    return isinstance(entry, (HumanEntry, AssistantTranscriptEntry)) and bool(
+        entry.display(truncate=0)
+    )
+
+
+def _has_messages(path: Path) -> bool:
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                if is_message(parse_line(line)):
+                    return True
+            except (UnsupportedTranscriptType, MalformedLine):
+                continue
+    return False
+
+
 class _HasPath(Protocol):
     @property
     def path(self) -> Path: ...
@@ -592,7 +610,7 @@ def best_copy_first(copies: Iterable[_Located]) -> list[_Located]:
 
     def rank(copy: _Located) -> tuple[bool, float]:
         try:
-            return first_timestamp(copy.path) is not None, copy.path.stat().st_mtime
+            return _has_messages(copy.path), copy.path.stat().st_mtime
         except OSError:
             return False, 0.0
 

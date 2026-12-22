@@ -12,6 +12,7 @@ spinning up a real git repo + worktrees.
 """
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,7 +31,9 @@ def stored(tmp_path):
         directory = tmp_path / "stored" / name
         directory.mkdir(parents=True)
         for session in sessions:
-            (directory / f"{session}.jsonl").touch()
+            path = directory / f"{session}.jsonl"
+            path.touch()
+            os.utime(path, (1, 1))
         return directory
 
     return make

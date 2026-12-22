@@ -45,7 +45,7 @@ LOCAL = "local"
 # returns: raise it when the records in `records.py` change shape, and machines on
 # different versions report each other as not searched instead of merging wrongly.
 ANSWER_TOOL = "answer_1"
-ANSWERING = "CC_EXPLORER_ANSWERING"  # set for a server started by another machine
+ANSWERING = "CC_EXPLORER_ANSWERING"  # set for a server started by another machine, to the name that one uses for this
 
 CONNECT_TIMEOUT = 45.0  # a first start may have to build the remote environment
 FAN_OUT_TIMEOUT = 600.0  # common words across all history take minutes
@@ -97,7 +97,7 @@ def configured_timeout(env: Mapping[str, str] = os.environ) -> float:
     return float(env.get("CC_EXPLORER_HOST_TIMEOUT") or FAN_OUT_TIMEOUT)
 
 
-def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]:
+def ssh_arguments(spec: HostSpec, env: Mapping[str, str] = os.environ) -> list[str]:
     command = env.get("CC_EXPLORER_REMOTE_COMMAND") or _DEFAULT_COMMAND
     # The remote answers for itself only, never for its own configured hosts.
     # It also leaves that machine's expired conversion copies to its own sessions.
@@ -105,7 +105,7 @@ def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]
     # exception's message can quote a conversation. It keeps its own log.
     settings = (
         "unset CC_EXPLORER_HOSTS; "
-        f"export {ANSWERING}=1 CC_EXPLORER_REAP=0 FASTMCP_LOG_LEVEL=CRITICAL; "
+        f"export {ANSWERING}={shlex.quote(spec.name)} CC_EXPLORER_REAP=0 FASTMCP_LOG_LEVEL=CRITICAL; "
     )
     if homes := env.get("CC_EXPLORER_CODEX_HOMES"):
         settings += f"export CC_EXPLORER_CODEX_HOMES={shlex.quote(homes)}; "
@@ -115,7 +115,7 @@ def ssh_arguments(target: str, env: Mapping[str, str] = os.environ) -> list[str]
         "-o", "ConnectTimeout=5",
         "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=3",
-        "--", target,
+        "--", spec.target,
         # The login shell may not be POSIX, so hand the script to sh explicitly.
         f"exec sh -c {shlex.quote(settings + command)}",
     ]
@@ -200,7 +200,7 @@ class RemoteHost:
         return Client(
             StdioTransport(
                 "sh",
-                ["-c", _SSH, "ssh", *ssh_arguments(self._spec.target)],
+                ["-c", _SSH, "ssh", *ssh_arguments(self._spec)],
                 env=dict(os.environ),
                 log_file=stderr,
             )

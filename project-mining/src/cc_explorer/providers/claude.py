@@ -5,9 +5,15 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
-from .._claude_paths import _canonicalize_path, _get_projects_dir, _get_worktree_paths, _sanitize_path
+from .._claude_paths import (
+    _canonicalize_path,
+    _get_projects_dir,
+    _get_worktree_paths,
+    _sanitize_path,
+    encodes,
+)
 from .._project_visibility import is_hidden_path
 from ..models import TranscriptEntry
 from ..parser import (
@@ -62,7 +68,7 @@ def _stored_agents() -> list[tuple[str, str]]:
 def _project_of(directory: Path) -> tuple[str, str | None] | None:
     """(project, worktree name) of a transcript directory; None when it has no
     readable path to say, or is hidden from cc-explorer."""
-    from ..corpus import _cwd_from_transcripts, _repo_root_from_worktree_path, encodes
+    from ..corpus import _cwd_from_transcripts, _repo_root_from_worktree_path
 
     cwd = _cwd_from_transcripts(transcripts_naming_cwd(directory))
     if not cwd:
@@ -103,6 +109,31 @@ def _project_of(directory: Path) -> tuple[str, str | None] | None:
     return project, worktree
 
 
+def _directories_of(projects: Sequence[str]) -> Callable[[Path], tuple[str, str | None] | None]:
+    """Says which of these projects a transcript directory is named for, and which
+    of its worktrees. Its transcripts may have been imported and say otherwise."""
+    checkouts: list[tuple[str, str, str | None]] = []
+    for project in projects:
+        worktrees = _get_worktree_paths(project)
+        if any(map(is_hidden_path, (project, *worktrees[:1]))):
+            continue
+        checkouts.append((project, project, None))
+        checkouts += [
+            (path, project, Path(path).name)
+            for path in worktrees[1:]
+            if not is_hidden_path(path)
+        ]
+
+    def owner(directory: Path) -> tuple[str, str | None] | None:
+        return next(
+            ((project, worktree) for path, project, worktree in checkouts
+             if encodes(directory.name, path)),
+            None,
+        )
+
+    return owner
+
+
 class ClaudeProvider:
     harness = Harness.claude
 
@@ -120,27 +151,59 @@ class ClaudeProvider:
                     worktree=copy.worktree,
                     harness=self.harness,
                 ) for copy in (conversation, *conversation.copies))
+        return refs + self._copies_elsewhere(refs)
+
+    def _copies_elsewhere(self, listed: Sequence[ProviderSession]) -> list[ProviderSession]:
+        """Copies of listed sessions in directories the listing did not cover:
+        another project's, or one that isn't named for a project."""
+        wanted = {ref.session_id.full for ref in listed}
+        covered = {ref.path for ref in listed}
+        if not wanted:
+            return []
+        refs: list[ProviderSession] = []
+        for directory, (transcripts, folders) in _stored_names().items():
+            here = {
+                name for name in wanted & (transcripts | folders)
+                if directory / f"{name}.jsonl" not in covered
+            }
+            here = (here & transcripts) | with_agents(directory, here - transcripts)
+            if here and (owner := _project_of(directory)):
+                refs += self._in_directory(directory, here, owner)
         return refs
 
-    def find_sessions(self, ids: Sequence[str]) -> list[ProviderSession]:
+    def _in_directory(
+        self, directory: Path, sessions: Iterable[str], owner: tuple[str, str | None]
+    ) -> list[ProviderSession]:
+        return [
+            ProviderSession(
+                session_id=PrefixId(session_id),
+                paths=(directory / f"{session_id}.jsonl",),
+                project_path=owner[0],
+                worktree=owner[1],
+                harness=self.harness,
+            )
+            for session_id in sorted(sessions)
+        ]
+
+    def find_sessions(
+        self, ids: Sequence[str], selected: Sequence[str] = ()
+    ) -> list[ProviderSession]:
         refs: list[ProviderSession] = []
         with_transcript: set[str] = set()
+        selected_owner = _directories_of(selected)
         for directory, names in _stored_names().items():
             transcripts, folders = (
                 {name for name in group if any(same_id(name, wanted) for wanted in ids)}
                 for group in names
             )
             agents_only = with_agents(directory, folders - transcripts)
-            if not (transcripts or agents_only) or not (owner := _project_of(directory)):
+            if not (transcripts or agents_only):
+                continue
+            owner = selected_owner(directory) or _project_of(directory)
+            if not owner:
                 continue
             with_transcript |= transcripts
-            refs.extend(ProviderSession(
-                session_id=PrefixId(session_id),
-                paths=(directory / f"{session_id}.jsonl",),
-                project_path=owner[0],
-                worktree=owner[1],
-                harness=self.harness,
-            ) for session_id in sorted(transcripts | agents_only))
+            refs += self._in_directory(directory, transcripts | agents_only, owner)
         return [ref for ref in refs if ref.session_id.full in with_transcript]
 
     def sessions_running(self, agent_ids: Sequence[str]) -> list[str]:

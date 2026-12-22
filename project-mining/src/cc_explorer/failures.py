@@ -42,7 +42,7 @@ from .models import (
     split_tool_name,
 )
 from .parser import load_transcript
-from .search import EachEntryOnce, session_sources
+from .search import session_sources
 from .utils import PrefixId, collapse_ws
 
 
@@ -341,7 +341,9 @@ def survey_failures(
         # conversion artifacts dropped. Intersect it with the rg hits rather
         # than re-deriving agent ids from filenames and re-reading provenance.
         hit_files = set(files)
-        once = EachEntryOnce()
+        # Copies of a transcript share the calls from before they parted, and each
+        # may have its own result for one that was running then.
+        counted: set[tuple[Optional[str], str, Optional[str]]] = set()
         for source in session_sources(ref):
             path = source.path
             if path not in hit_files:
@@ -354,7 +356,7 @@ def survey_failures(
                     continue
 
             try:
-                entries = [e for _, e in once.of(source, load_transcript(path))]
+                entries = load_transcript(path)
             except Exception:
                 continue
             survey.transcripts_scanned += 1
@@ -362,6 +364,12 @@ def survey_failures(
             agent_id = source.agent_id
 
             for call in collect_tool_calls(entries):
+                if source.other_copies:
+                    outcome = call.result.text if call.result else None
+                    key = (agent_id.full if agent_id else None, call.id, outcome)
+                    if key in counted:
+                        continue
+                    counted.add(key)
                 ts = call.timestamp
                 if lo is not None and (ts is None or ts < lo):
                     continue

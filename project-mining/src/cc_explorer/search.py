@@ -33,7 +33,7 @@ from .models import (
 from .corpus import EPOCH as _EPOCH, Corpus, SessionRef, TranscriptSource
 from .formatting import _match_example
 from .conversion import read_provenance
-from .parser import load_transcript, report_unreadable
+from .parser import is_message, load_transcript, report_unreadable
 from .providers import Harness, provider_for
 from .subagents import agent_file_copies, discover_subagents
 from .utils import PrefixId, smart_truncate
@@ -331,10 +331,7 @@ class SessionInfo:
 
         # Count meaningful messages — entries with actual content
         message_count = sum(
-            1
-            for e in entries
-            if isinstance(e, (HumanEntry, AssistantTranscriptEntry))
-            and len(e.display(truncate=0)) > 0
+            1 for e in entries if is_message(e)
         )
         if message_count == 0:
             return None

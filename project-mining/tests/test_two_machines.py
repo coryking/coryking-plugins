@@ -424,9 +424,10 @@ def test_a_chat_two_other_machines_hold_is_returned_once(machines):
         hosts="there,copy",
     )
     [session] = grep["sessions"]
-    assert (session["session"], session["host"], session["patterns"][0]["hits"]) == (THERE, "there", 3)
+    assert (session["session"], session["patterns"][0]["hits"]) == (THERE, 3)
     assert found["total_hits"] == 7
-    assert read["host"] in ("there", "copy")
+    # The two hold the same chat, so either's will do.
+    assert {session["host"], read["host"]} <= {"there", "copy"}
 
 
 def test_another_machines_second_copy_can_be_read_from_here(machines):
@@ -436,6 +437,7 @@ def test_another_machines_second_copy_can_be_read_from_here(machines):
     [shown] = machines.call(("browse_session", {"session": alone}))
     assert shown["host"] == "there" and "after parting" in str(shown["chats"])
     [note] = shown["missing_history"]
+    assert "host='there'" in note
     path = note.split("session='")[1].split("'")[0]
     [other] = machines.call(("browse_session", {"session": path}))
     assert other["host"] == "there" and "before parting" in str(other["chats"])

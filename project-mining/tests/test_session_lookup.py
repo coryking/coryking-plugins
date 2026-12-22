@@ -448,3 +448,104 @@ def test_converting_a_parted_session_says_what_was_left_behind(parted):
     })
     assert not converted.is_error
     assert str(parted[0]) in converted.structured_content["missing_history"][0]
+
+
+def test_a_newer_stub_with_a_timestamp_does_not_hide_the_conversation():
+    real = _session(ONE, _turn(1, "needle"), _turn(2, "needle"), written=2)
+    stub = {**_turn(9, ""), "type": "system", "subtype": "local_command", "content": "x"}
+    _session(ONE, stub, cwd=WORKTREE, written=9)
+    for corpus in (Corpus.discover(), Corpus.find([ONE])):
+        assert corpus.refs[0].path == real
+    assert not _call("grep_session", {"session": ONE, "patterns": ["needle"]}).is_error
+
+
+def test_a_failure_counts_when_only_its_call_is_shared():
+    call, _ = _failed_call(3, "")
+    _, failed = _failed_call(3, "failed in the old copy")
+    _, worked = _failed_call(3, "worked in the new copy")
+    worked["message"]["content"][0]["is_error"] = False
+    _session(ONE, _turn(1, "go"), call, failed, written=3)
+    _session(ONE, _turn(1, "go"), call, worked, *_failed_call(5, "another"), cwd=WORKTREE, written=5)
+    assert _call("survey_failures", {}).structured_content["total"] == 2
+
+
+def test_two_agents_for_one_dispatch_keep_their_own_transcripts():
+    for agent, cwd in ((SHARED_AGENT, PROJECT), (WORKER, WORKTREE)):
+        _session(ONE, _turn(1, "go"), _failed_call(3, "x")[0], cwd=cwd)
+        path = _agent(ONE, agent, _turn(4, agent), cwd=cwd)
+        path.with_suffix(".meta.json").write_text(json.dumps({"agentType": "x", "toolUseId": "toolu_3"}))
+    detail = _call("get_agent_detail", {"agent_ids": [SHARED_AGENT, WORKER]}).structured_content
+    assert [agent["prompt"] for agent in detail["agents"]] == [SHARED_AGENT, WORKER]
+
+
+def test_an_agent_read_by_path_is_labelled_with_the_directory_it_is_in(parted):
+    path = _directory(PROJECT) / ONE / "subagents" / f"agent-{SHARED_AGENT}.jsonl"
+    assert "worktree" not in _call("browse_session", {"session": str(path)}).structured_content
+
+
+OTHER = "/work/other"
+
+
+def test_a_session_in_two_projects_is_one_session_everywhere():
+    _session(ONE, _turn(1, "shared needle"), _turn(2, "needle here"), written=2)
+    newer = _session(ONE, _turn(1, "shared needle"), _turn(3, "needle there", cwd=OTHER), cwd=OTHER, written=3)
+    _agent(ONE, WORKER, _turn(4, "agent"), cwd=OTHER)
+
+    assert Corpus.discover().refs == Corpus.find([ONE]).refs
+    for project, text in ((PROJECT, "needle here"), (OTHER, "needle there")):
+        assert Corpus.discover([project]).refs == Corpus.find([ONE], [project]).refs
+        shown = _call("browse_session", {"session": ONE, "projects": [project]}).structured_content
+        assert shown["project"] == project and text in str(shown["chats"])
+    listed = _call("list_project_sessions", {"projects": [PROJECT], "min_messages": 0}).structured_content
+    assert str(newer) in listed["missing_history"][0]
+    assert listed["sessions"][0]["agents_present"] == 1
+
+    [active] = build_activity_timeline(
+        after=datetime.fromisoformat(_at(0)), before=datetime.fromisoformat(_at(30)), tz="UTC"
+    )["sessions"]
+    assert active["human_turns"] == 3 and active["n_sub"] == 1
+
+
+def test_a_project_holding_only_a_sessions_agents_leads_to_the_session():
+    _session(ONE, _turn(1, "needle"))
+    _session(TWO, _turn(1, "x", cwd=OTHER), cwd=OTHER)
+    _agent(ONE, WORKER, _turn(4, "agent"), cwd=OTHER)
+    for tool in ("browse_session", "list_session_agents"):
+        assert not _call(tool, {"session": ONE, "projects": [OTHER]}).is_error
+
+
+@pytest.mark.parametrize("cwd", [PROJECT, None])
+def test_a_selected_project_finds_chats_that_do_not_name_it(cwd):
+    turn = _turn(1, "needle", cwd=cwd)
+    if cwd is None:
+        del turn["cwd"]
+    _session(ONE, turn, cwd=OTHER)
+    scope = {"projects": [OTHER]}
+    assert _call("search_projects", {"patterns": ["needle"], **scope}).structured_content["total_hits"] == 1
+    assert _call("browse_session", {"session": ONE, **scope}).structured_content["project"] == OTHER
+
+
+def test_a_name_also_means_the_directory_in_projects(monkeypatch):
+    checkout = str(Path.home() / "projects" / "feature")
+    monkeypatch.setattr(claude_paths, "_get_worktree_paths", lambda cwd: [PROJECT, checkout])
+    monkeypatch.setattr(claude_module, "_get_worktree_paths", lambda cwd: [PROJECT, checkout])
+    _session(ONE, _turn(1, "needle", cwd=checkout), cwd=checkout)
+    assert _found(ONE, projects=["feature"]) == [ONE]
+
+
+def test_changing_a_converted_agent_accounts_for_its_copies():
+    _session(TWO, _turn(1, "source"), _turn(2, "more"))
+    for cwd in (PROJECT, WORKTREE):
+        _session(ONE, _turn(1, "parent"), cwd=cwd)
+    made = _call("convert_session", {
+        "direction": "session_to_subagent", "src_id": TWO, "dest_parent_session": ONE,
+    }).structured_content["created_id"]
+    [file] = _directory(PROJECT).parent.rglob(f"agent-{made}.jsonl")
+    there = _directory(WORKTREE if _directory(PROJECT) in file.parents else PROJECT)
+    copy = there / ONE / "subagents" / file.name
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(file.read_bytes())
+
+    deleted = _call("delete_conversions", {"ids": [made]}).structured_content["deleted"]
+    assert {item["path"] for item in deleted} == {str(file), str(copy)}
+    assert not file.exists() and not copy.exists()

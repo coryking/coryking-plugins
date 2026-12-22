@@ -1150,6 +1150,7 @@ class ToolCall:
     a result that came back empty, so callers must not conflate them.
     """
 
+    id: str
     name: str  # full tool name, e.g. mcp__server__do_thing
     input: dict[str, Any]
     timestamp: Optional[datetime] = None
@@ -1204,6 +1205,7 @@ def collect_tool_calls(entries: list[TranscriptEntry]) -> list[ToolCall]:
                 continue
             calls.append(
                 ToolCall(
+                    id=item.id.full,
                     name=item.name,
                     input=item.input,
                     timestamp=entry.timestamp,

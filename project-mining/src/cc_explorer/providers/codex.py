@@ -309,7 +309,7 @@ class CodexProvider:
             if wanted is None or session.project_path in wanted
         ]
 
-    def find_sessions(self, ids: Sequence[str]) -> list[ProviderSession]:
+    def find_sessions(self, ids: Sequence[str], selected: Sequence[str] = ()) -> list[ProviderSession]:
         metas = self._all_metas()
         threads = {
             thread for thread in {meta.thread_id for meta in metas}

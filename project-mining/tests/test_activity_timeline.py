@@ -3,7 +3,7 @@
 All fixtures are SYNTHETIC. This is a public repo: no real conversation text,
 paths, or project names from the live corpus appear here.
 
-The core walks projects via resolve_projects / load_conversations / collect_agent_files.
+The core walks Corpus.discover, which lists projects via load_conversations.
 We monkeypatch those three seams (in the cc_explorer.activity namespace) so the
 walk consumes synthetic JSONL files we write to tmp_path, exercising the real
 parser, scan, bucketing, folding, and rollup math end to end.
@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 
 import cc_explorer.activity as activity
+import cc_explorer.corpus as corpus_module
+import cc_explorer.providers.claude as claude_module
 import cc_explorer.subagents as subagents
 from cc_explorer.activity import build_activity_timeline
 from cc_explorer.parser import ConversationRef
@@ -216,8 +218,8 @@ def corpus(tmp_path, monkeypatch):
     def fake_load_conversations(proj_path):
         return projects.get(proj_path, {})
 
-    monkeypatch.setattr(activity, "resolve_projects", fake_resolve_projects)
-    monkeypatch.setattr(activity, "load_conversations", fake_load_conversations)
+    monkeypatch.setattr(corpus_module, "resolve_projects", fake_resolve_projects)
+    monkeypatch.setattr(claude_module, "load_conversations", fake_load_conversations)
 
     return register
 
