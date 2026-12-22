@@ -558,13 +558,27 @@ def _holding(refs: Iterable[SessionRef], agent_path: Path) -> SessionRef | None:
     return next((c for c in copies if c.path.with_suffix("") in agent_path.parents), None)
 
 
+def _files_elsewhere(refs: Iterable[SessionRef], agent_id: str) -> list[Path]:
+    """An agent's files in the copies of its session outside the projects asked for."""
+    return [
+        file.path
+        for ref in refs
+        for files in agent_file_copies(copy.path for copy in ref.elsewhere)
+        for file in files
+        if file.agent_id == agent_id
+    ]
+
+
 def _files_of_agent(refs: Iterable[SessionRef], path: Path) -> list[Path]:
     """Every file of the agent one of whose files is `path`, that one first."""
     files = next(
-        files
-        for ref in refs
-        for files in agent_file_copies(ref.held_at)
-        if any(file.path == path for file in files)
+        (
+            files
+            for ref in refs
+            for files in agent_file_copies(ref.held_at)
+            if any(file.path == path for file in files)
+        ),
+        [],  # deleted since it was found
     )
     return [path, *(file.path for file in files if file.path != path)]
 
@@ -903,7 +917,7 @@ def list_project_sessions(
     sessions = _started_by(sessions, before)
     for s in sessions:
         _note_other_copies(
-            s.path, (copy.path for copy in s.copies), f"listed chat {s.session_id.full}"
+            s.path, (copy.path for copy in (*s.copies, *s.elsewhere)), f"listed chat {s.session_id.full}"
         )
 
     return SessionRecords.of(sessions, _current_session_id(), unknown)
@@ -1857,13 +1871,16 @@ def _resolve_agent_for_convert(src_id: str, src_project: str | None):
     transcript is ever parsed.
     """
     proj_sel = [src_project] if src_project else None
-    corpus = Corpus.find([src_id], proj_sel, [Harness.claude.value], agents=True)
+    corpus = Corpus.find(
+        [src_id], proj_sel, [Harness.claude.value], agents=True, only_there=True
+    )
 
     matches: list[tuple[AgentFile, SessionRef, list[Path]]] = []
     for r in corpus.refs:
         for af, *others in agent_file_copies(r.held_at):
             if af.agent_id and PrefixId(af.agent_id) == src_id:
-                matches.append((af, r, [other.path for other in others]))
+                elsewhere = _files_elsewhere([r], af.agent_id)
+                matches.append((af, r, [*(other.path for other in others), *elsewhere]))
 
     if not matches:
         raise ToolError(f"No subagent matching: {src_id}")
@@ -2070,16 +2087,18 @@ def _resolve_artifact_for_rewind(
     authority for both the too-short guard and the no-match message.
     """
     proj_sel = [src_project] if src_project else None
-    corpus = Corpus.find([src_id], proj_sel, agents=True)
+    corpus = Corpus.find([src_id], proj_sel, agents=True, only_there=True)
     _, kind, full_id, path = resolve_artifacts([src_id], corpus.refs)[0]
-    if not kind or path is None:
+    # A Claude session can have only its agents in the project asked for.
+    ref = next((r for r in corpus.refs if r.path == path), None)
+    absent = ref is not None and ref.harness is Harness.claude and not ref.path.exists()
+    if not kind or path is None or absent:
         raise ToolError(f"No session or subagent matching: {src_id}")
-    files = (
-        _files_of_agent(corpus.refs, path)
-        if kind == "subagent"
-        else next(r.held_at for r in corpus.refs if r.path == path)
-    )
-    for other in files[1:]:
+    if ref is None:
+        others = [*_files_of_agent(corpus.refs, path)[1:], *_files_elsewhere(corpus.refs, full_id)]
+    else:
+        others = [copy.path for copy in (*ref.copies, *ref.elsewhere)]
+    for other in others:
         if other.exists():
             coverage.note(
                 f"Warning: this rewinds {path} only. Its copy at {other} is unchanged.",
@@ -2204,16 +2223,18 @@ def delete_conversions(
                 f"session ({current!r}): {e}. "
                 f"Pass explicit ids instead of relying on the sweep."
             ) from e
-        for af in [file for files in agent_file_copies(holding.held_at) for file in files]:
-            if not af.is_conversion_artifact:
+        for files in agent_file_copies(holding.held_at):
+            if not all(file.is_conversion_artifact for file in files):
                 continue
-            if growth_exceeded(af.path):
-                refused.append(RefusedDeletion(id=af.agent_id, reason=_REFUSE_GROWTH))
+            agent_id = files[0].agent_id
+            if any(growth_exceeded(file.path) for file in files):
+                refused.append(RefusedDeletion(id=agent_id, reason=_REFUSE_GROWTH))
                 continue
-            delete_agent_conversion(af.path)
-            deleted.append(
-                DeletedConversion(id=af.agent_id, kind="subagent", path=str(af.path))
-            )
+            for file in files:
+                delete_agent_conversion(file.path)
+                deleted.append(
+                    DeletedConversion(id=agent_id, kind="subagent", path=str(file.path))
+                )
         return DeleteConversionsResponse(deleted=deleted, refused=refused)
 
     # Resolve all ids over a filename-only corpus, narrowed to the holding
@@ -2223,6 +2244,12 @@ def delete_conversions(
     # placeholders and are refused per-id below.
     corpus = Corpus.find(ids, agents=True)
     resolved = resolve_artifacts(ids, corpus.refs)
+    # Listed before anything is deleted: two ids can name one agent.
+    files_of = {
+        full_id: _files_of_agent(corpus.refs, path)
+        for _, kind, full_id, path in resolved
+        if kind == "subagent" and path is not None
+    }
 
     for raw_id, kind, full_id, path in resolved:
         if not kind or path is None:
@@ -2235,7 +2262,9 @@ def delete_conversions(
             refused.append(RefusedDeletion(id=raw_id, reason=_REFUSE_SESSION))
             continue
         # subagent, with its files in any copies of the session
-        files = _files_of_agent(corpus.refs, path)
+        files = files_of.pop(full_id, None)
+        if files is None:
+            continue  # another of these ids was the same agent
         if not all(map(is_conversion_artifact, files)):
             refused.append(RefusedDeletion(id=raw_id, reason=_REFUSE_NOT_CONVERSION))
             continue

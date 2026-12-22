@@ -362,6 +362,8 @@ class SessionRef:
     # They can hold turns and agents this one lacks, so searches cover them all;
     # `path` is the one shown when a conversation is read in order.
     copies: tuple["SessionRef", ...] = ()
+    # Copies outside the projects asked for: not searched, only mentioned.
+    elsewhere: tuple["SessionRef", ...] = ()
 
     @property
     def held_at(self) -> list[Path]:
@@ -403,7 +405,9 @@ def _one_ref_each(sessions: Iterable[ProviderSession]) -> list[SessionRef]:
     for copies in held.values():
         # Of equally good copies the main worktree's leads, whatever order the
         # disk listed them in.
-        best, *others = best_copy_first(sorted(copies, key=lambda c: c.worktree is not None))
+        best, *others = best_copy_first(
+            sorted(copies, key=lambda c: (c.worktree is not None, c.project_path))
+        )
         refs.append(replace(best, copies=tuple(others)))
     return refs
 
@@ -411,8 +415,8 @@ def _one_ref_each(sessions: Iterable[ProviderSession]) -> list[SessionRef]:
 def _shown_within(refs: Iterable[SessionRef], in_scope: Callable[[SessionRef], bool]) -> list[SessionRef]:
     """The refs in scope: those with any copy that is, shown as that copy.
 
-    The rest of its copies stay with it, so the caller still hears of them. When
-    all that is in scope is a session's agents, its best transcript is shown.
+    Its copies out of scope become `elsewhere`. When all that is in scope is a
+    session's agents, `path` does not exist.
     """
     within = []
     for ref in refs:
@@ -420,9 +424,12 @@ def _shown_within(refs: Iterable[SessionRef], in_scope: Callable[[SessionRef], b
         scoped = [copy for copy in copies if in_scope(copy)]
         if not scoped:
             continue
-        shown = next((copy for copy in scoped if copy.path.exists()), copies[0])
-        others = tuple(copy for copy in copies if copy is not shown)
-        within.append(replace(shown, copies=others))
+        shown = next((copy for copy in scoped if copy.path.exists()), scoped[0])
+        within.append(replace(
+            shown,
+            copies=tuple(copy for copy in scoped if copy is not shown),
+            elsewhere=tuple(copy for copy in copies if copy not in scoped),
+        ))
     return within
 
 
@@ -468,6 +475,7 @@ class Corpus:
         projects: Optional[Sequence[str]] = None,
         harnesses: Optional[list[str]] = None,
         agents: bool = False,
+        only_there: bool = False,
     ) -> "Corpus":
         """The sessions with these ids or prefixes, read straight from disk.
 
@@ -478,6 +486,11 @@ class Corpus:
         `agents` also takes subagent ids and yields the sessions holding them.
         Ids shorter than MIN_ID_LEN never match an agent; `resolve.py` raises the
         error about them.
+
+        `projects` says which session is meant. All of it is then in the answer,
+        wherever its copies are, led by the copy in those projects. With
+        `only_there`, as for a file about to be changed, the others stay
+        `elsewhere`.
         """
         names = {p for p in projects or () if _is_project_name(p)}
         paths = {settle_project(p) for p in projects or ()} - names
@@ -501,9 +514,18 @@ class Corpus:
         refs = _one_ref_each(found)
         if not projects:
             return cls(refs)
-        return cls(_shown_within(
+        within = _shown_within(
             refs, lambda ref: ref.project_path in paths or Path(ref.project_path).name in names
-        ))
+        )
+        if only_there:
+            return cls(within)
+        whole = []
+        for ref in within:
+            shown, *others = [replace(ref, copies=(), elsewhere=()), *ref.copies, *ref.elsewhere]
+            if not shown.path.exists():  # that project has only its agents
+                shown, *others = best_copy_first([shown, *others])
+            whole.append(replace(shown, copies=tuple(others)))
+        return cls(whole)
 
     def written_since(self, after: datetime) -> "Corpus":
         """Refs still being written at or after `after`, subagents included.

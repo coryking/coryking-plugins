@@ -493,12 +493,18 @@ def test_a_session_in_two_projects_is_one_session_everywhere():
 
     assert Corpus.discover().refs == Corpus.find([ONE]).refs
     for project, text in ((PROJECT, "needle here"), (OTHER, "needle there")):
-        assert Corpus.discover([project]).refs == Corpus.find([ONE], [project]).refs
+        [listed], [found] = Corpus.discover([project]).refs, Corpus.find([ONE], [project]).refs
+        assert listed.path == found.path
+        assert [copy.path for copy in listed.elsewhere] == [copy.path for copy in found.copies]
         shown = _call("browse_session", {"session": ONE, "projects": [project]}).structured_content
         assert shown["project"] == project and text in str(shown["chats"])
     listed = _call("list_project_sessions", {"projects": [PROJECT], "min_messages": 0}).structured_content
     assert str(newer) in listed["missing_history"][0]
-    assert listed["sessions"][0]["agents_present"] == 1
+    # What the other project's copy adds is that project's, when only one is asked for.
+    assert listed["sessions"][0]["agents_present"] == 0
+    for scope, hits in (({}, 3), ({"projects": [PROJECT]}, 2), ({"projects": [OTHER]}, 2)):
+        found = _call("search_projects", {"patterns": ["needle"], **scope}).structured_content
+        assert found["total_hits"] == hits
 
     [active] = build_activity_timeline(
         after=datetime.fromisoformat(_at(0)), before=datetime.fromisoformat(_at(30)), tz="UTC"
@@ -533,19 +539,55 @@ def test_a_name_also_means_the_directory_in_projects(monkeypatch):
     assert _found(ONE, projects=["feature"]) == [ONE]
 
 
-def test_changing_a_converted_agent_accounts_for_its_copies():
-    _session(TWO, _turn(1, "source"), _turn(2, "more"))
-    for cwd in (PROJECT, WORKTREE):
-        _session(ONE, _turn(1, "parent"), cwd=cwd)
+def _converted_twice(cwd: str) -> tuple[str, Path, Path]:
+    """(id, file here, file in cwd's directory) of a converted agent of session ONE."""
+    _session(TWO, _turn(1, "source"), _turn(2, "more"), _turn(3, "last"))
+    _session(ONE, _turn(1, "parent"))
     made = _call("convert_session", {
         "direction": "session_to_subagent", "src_id": TWO, "dest_parent_session": ONE,
     }).structured_content["created_id"]
-    [file] = _directory(PROJECT).parent.rglob(f"agent-{made}.jsonl")
-    there = _directory(WORKTREE if _directory(PROJECT) in file.parents else PROJECT)
-    copy = there / ONE / "subagents" / file.name
-    copy.parent.mkdir(parents=True)
-    copy.write_bytes(file.read_bytes())
+    [here] = _directory(PROJECT).rglob(f"agent-{made}.jsonl")
+    _session(ONE, _turn(1, "parent", cwd=cwd), cwd=cwd)
+    there = _directory(cwd) / ONE / "subagents" / here.name
+    there.parent.mkdir(parents=True)
+    there.write_bytes(here.read_bytes())
+    return made, here, there
 
-    deleted = _call("delete_conversions", {"ids": [made]}).structured_content["deleted"]
-    assert {item["path"] for item in deleted} == {str(file), str(copy)}
-    assert not file.exists() and not copy.exists()
+
+def test_deleting_a_converted_agent_deletes_its_copies_once():
+    made, here, there = _converted_twice(WORKTREE)
+    ids = [made, made[:8], "a9999999999"]
+    result = _call("delete_conversions", {"ids": ids}).structured_content
+    assert sorted(item["path"] for item in result["deleted"]) == sorted([str(here), str(there)])
+    assert [item["id"] for item in result["refused"]] == ["a9999999999"]
+    assert not here.exists() and not there.exists()
+
+
+def test_rewinding_in_a_project_leaves_other_projects_alone():
+    made, here, there = _converted_twice(OTHER)
+    os.utime(here, (1, 1))  # the other project's copy is the newer
+    whole = there.read_bytes()
+    assert here.read_bytes() == whole
+    turn = next(
+        row["uuid"] for row in map(json.loads, whole.splitlines()) if "more" in str(row.get("message"))
+    )
+    result = _call("rewind_transcript", {"src_id": made, "turn": turn, "src_project": PROJECT})
+    assert not result.is_error, result.content
+    assert there.read_bytes() == whole and here.read_bytes() != whole
+    assert str(there) in result.structured_content["missing_history"][0]
+
+
+def test_an_agent_is_matched_to_its_own_dispatch_before_anothers():
+    """Only the older copy has the dispatch's result, which names the agent."""
+    call, result = _failed_call(3, "done")
+    result["toolUseResult"] = {"agentId": SHARED_AGENT, "status": "completed"}
+    call["message"]["content"][0]["name"] = "Agent"
+    call["message"]["content"][0]["input"] = {"prompt": "go", "description": "x"}
+    for agent, cwd, turns in ((SHARED_AGENT, PROJECT, [call, result]), (WORKER, WORKTREE, [call])):
+        _session(ONE, _turn(1, "go"), *turns, cwd=cwd, written=2 if cwd == PROJECT else 9)
+        path = _agent(ONE, agent, _turn(4, agent), cwd=cwd, written=2 if cwd == PROJECT else 9)
+        path.with_suffix(".meta.json").write_text(json.dumps({"agentType": "x", "toolUseId": "toolu_3"}))
+    detail = _call("get_agent_detail", {"agent_ids": [SHARED_AGENT, WORKER]}).structured_content
+    assert "not_found" not in detail
+    for agent, wanted in zip(detail["agents"], (SHARED_AGENT, WORKER)):
+        assert wanted in agent["output_file"]["path"]

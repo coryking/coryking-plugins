@@ -273,6 +273,7 @@ class SessionInfo:
     # The same session in other project directories; see SessionRef.copies. The
     # facts above describe this copy alone.
     copies: tuple[SessionRef, ...] = ()
+    elsewhere: tuple[SessionRef, ...] = ()
 
     @property
     def held_at(self) -> list[Path]:
@@ -389,6 +390,7 @@ class SessionInfo:
             harness=ref.harness,
             paths=ref.paths or (ref.path,),
             copies=ref.copies,
+            elsewhere=ref.elsewhere,
         )
 
 

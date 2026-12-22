@@ -436,17 +436,15 @@ def discover_subagents(
         if sa.agent_id:
             by_agent_id[sa.agent_id.full] = sa
 
-    matched: set[int] = set()
+    matched = {id(by_agent_id[af.agent_id]) for af, *_ in files if af.agent_id in by_agent_id}
     orphans: list[SubagentInfo] = []
 
     for af, *others in files:
-        target: Optional[SubagentInfo] = None
-        if af.tool_use_id and af.tool_use_id in by_tool_use:
-            target = by_tool_use[af.tool_use_id]
-        elif af.agent_id in by_agent_id:
-            target = by_agent_id[af.agent_id]
-        if target is not None and id(target) in matched:
-            target = None  # a second agent for one dispatch is an agent of its own
+        target = by_agent_id.get(af.agent_id)
+        if target is None and af.tool_use_id:
+            target = by_tool_use.get(af.tool_use_id)
+            if target is not None and id(target) in matched:
+                target = None  # a second agent for one dispatch is an agent of its own
 
         if target is not None:
             if not target.agent_id:
