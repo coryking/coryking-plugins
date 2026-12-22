@@ -500,6 +500,8 @@ def test_a_session_in_two_projects_is_one_session_everywhere():
         assert shown["project"] == project and text in str(shown["chats"])
     listed = _call("list_project_sessions", {"projects": [PROJECT], "min_messages": 0}).structured_content
     assert str(newer) in listed["missing_history"][0]
+    turn = _call("read_turn", {"turn": "00000002", "projects": [PROJECT]}).structured_content
+    assert str(newer) in turn["missing_history"][0]
     # What the other project's copy adds is that project's, when only one is asked for.
     assert listed["sessions"][0]["agents_present"] == 0
     for scope, hits in (({}, 3), ({"projects": [PROJECT]}, 2), ({"projects": [OTHER]}, 2)):

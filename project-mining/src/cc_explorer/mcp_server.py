@@ -558,7 +558,7 @@ def _holding(refs: Iterable[SessionRef], agent_path: Path) -> SessionRef | None:
     return next((c for c in copies if c.path.with_suffix("") in agent_path.parents), None)
 
 
-def _files_elsewhere(refs: Iterable[SessionRef], agent_id: str) -> list[Path]:
+def _files_elsewhere(refs: Iterable[SessionRef | SessionInfo], agent_id: str) -> list[Path]:
     """An agent's files in the copies of its session outside the projects asked for."""
     return [
         file.path
@@ -1331,8 +1331,15 @@ def read_turn(
     if not entries:
         # In a chat that is here, a missing turn is missing everywhere.
         raise (ToolError if session else NotHere)(f"Turn {turn} not found")
-    assert source is not None  # it is where the entries came from
-    _note_other_copies(source.path, source.other_copies, "agent" if source.agent_id else "chat")
+    assert session_info is not None and source is not None  # where the entries came from
+    elsewhere = (
+        _files_elsewhere([session_info], source.agent_id.full)
+        if source.agent_id
+        else [copy.path for copy in session_info.elsewhere]
+    )
+    _note_other_copies(
+        source.path, [*source.other_copies, *elsewhere], "agent" if source.agent_id else "chat"
+    )
 
     return ReadTurnResponse.from_entries(
         session_info, turn, entries, truncate=truncate, hide=hide_set, agent_id=source.agent_id
