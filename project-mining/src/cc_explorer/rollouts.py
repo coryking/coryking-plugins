@@ -29,6 +29,13 @@ _PLAIN = ".jsonl"
 _ZST = ".zst"
 _BUFFER = 1 << 17
 
+# The whole error, so a machine asking this one can recognise it.
+ZSTD_NEEDED = (
+    "cc-explorer needs the `zstd` program to search compressed Codex chats, and this "
+    "server could not run it. Install zstd, make sure it is on the server's PATH, and "
+    "try again."
+)
+
 T = TypeVar("T")
 
 

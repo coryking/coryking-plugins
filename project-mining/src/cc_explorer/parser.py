@@ -23,7 +23,7 @@ from cachetools import LRUCache
 from pydantic import BaseModel
 
 from . import logs
-from .rollouts import RolloutDamaged, open_rollout, stat_rollout
+from .rollouts import RolloutDamaged, open_rollout, stat_rollout, stored_at
 from .utils import PrefixId
 from .models import (
     AssistantTranscriptEntry,
@@ -309,7 +309,8 @@ def report_damaged(path: Path) -> None:
     """Count a compressed transcript that stopped decoding before its end."""
     with collect_parser_diagnostics() as diagnostics:
         with diagnostics._lock:
-            diagnostics.damaged.add(path)
+            # However it was reached: a chat counts once.
+            diagnostics.damaged.add(stored_at(path).resolve())
 
 
 def report_unreadable(path: Path) -> None:

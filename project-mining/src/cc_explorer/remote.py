@@ -39,6 +39,7 @@ from fastmcp.exceptions import ToolError
 
 from . import logs
 from .providers import Harness
+from .rollouts import ZSTD_NEEDED
 
 LOCAL = "local"
 # The tool one cc-explorer calls on another. The number is the version of what it
@@ -331,6 +332,11 @@ class RemoteHost:
                 tool=tool,
                 **({"answer": logs.without(message, _strings(arguments))} if expected else {}),
             )
+            if ZSTD_NEEDED in message:
+                raise HostUnavailable(
+                    "could not run the `zstd` program, which searching its compressed "
+                    "Codex chats needs"
+                )
             raise ToolError(message)
         return result.structured_content or {}
 
