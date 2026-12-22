@@ -1,6 +1,6 @@
 {
   "name": "project-mining",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "Read agent history and gather original evidence for project and attention analysis.",
   "author": {
     "name": "Cory King",

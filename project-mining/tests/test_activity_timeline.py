@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import cc_explorer.activity as activity
+import cc_explorer.subagents as subagents
 from cc_explorer.activity import build_activity_timeline
 from cc_explorer.parser import ConversationRef
 from cc_explorer.subagents import AgentFile
@@ -194,11 +195,9 @@ def corpus(tmp_path, monkeypatch):
     """A controllable synthetic corpus.
 
     Returns a `register(project_name, session_id, entries, subagents=...)` helper
-    and wires resolve_projects / load_conversations / collect_agent_files so the
-    core walks exactly what we register.
+    and wires resolve_projects / load_conversations so the core walks exactly what we register.
     """
     projects: dict[str, dict[str, ConversationRef]] = {}
-    agent_files: dict[Path, list[AgentFile]] = {}
 
     def register(project, session_id, entries, subagents=None):
         proj_dir = tmp_path / project
@@ -207,12 +206,9 @@ def corpus(tmp_path, monkeypatch):
         projects.setdefault(str(proj_dir), {})[PrefixId(session_id)] = ConversationRef(
             path=path, worktree=None
         )
-        files = []
         for sub_id, sub_entries in (subagents or {}).items():
             sub_path = path.with_suffix("") / "subagents" / f"agent-{sub_id}.jsonl"
             write_jsonl(sub_path, sub_entries)
-            files.append(AgentFile(agent_id=sub_id, path=sub_path))
-        agent_files[path] = files
 
     def fake_resolve_projects(sel):
         return list(projects.keys())
@@ -220,14 +216,8 @@ def corpus(tmp_path, monkeypatch):
     def fake_load_conversations(proj_path):
         return projects.get(proj_path, {})
 
-    def fake_collect_agent_files(subdir: Path):
-        # subdir is <session>/subagents; map back to the session file.
-        session_file = subdir.parent.with_suffix(".jsonl")
-        return agent_files.get(session_file, [])
-
     monkeypatch.setattr(activity, "resolve_projects", fake_resolve_projects)
     monkeypatch.setattr(activity, "load_conversations", fake_load_conversations)
-    monkeypatch.setattr(activity, "collect_agent_files", fake_collect_agent_files)
 
     return register
 
@@ -886,8 +876,7 @@ class TestMtimePruning:
                 AgentFile(agent_id=SUB_ID, path=sub_path, is_conversion_artifact=True)
             ]
 
-        monkeypatch.setattr(activity, "collect_agent_files", fake_collect_agent_files)
-
+        monkeypatch.setattr(subagents, "collect_agent_files", fake_collect_agent_files)
         scanned: list[Path] = []
         real_scan = activity._scan
 

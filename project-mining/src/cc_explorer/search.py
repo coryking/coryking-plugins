@@ -13,7 +13,7 @@ from datetime import datetime
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
-from typing import Iterable, Mapping, Optional, Sequence, TypeGuard
+from typing import Iterable, Iterator, Mapping, Optional, Sequence, TypeGuard
 
 from . import logs
 from .models import (
@@ -35,7 +35,7 @@ from .formatting import _match_example
 from .conversion import read_provenance
 from .parser import load_transcript, report_unreadable
 from .providers import Harness, provider_for
-from .subagents import collect_agent_files, discover_subagents, resolve_subagents_dir
+from .subagents import agent_file_copies, discover_subagents
 from .utils import PrefixId, smart_truncate
 
 
@@ -86,33 +86,92 @@ def session_sources(
     text is a duplicate of a real transcript already in the corpus, so searching
     them would double-count and surface synthetic copies. They remain visible in
     list_session_agents (labeled), just not searched.
+
+    A session several directories hold yields every copy of every transcript, as
+    separate sources. Read their entries through `EachEntryOnce`, or what the
+    copies share counts more than once.
     """
     if isinstance(session, Path):
         transcript_path = session
         harness = Harness.claude
         paths = (session,)
+        held_at = [session]
     else:
         transcript_path = session.path
         harness = session.harness
         paths = session.paths or (session.path,)
-    sources: list[TranscriptSource] = [TranscriptSource(
-        agent_id=None,
-        path=transcript_path,
-        harness=harness,
-        paths=paths,
-    )]
+        held_at = session.held_at
     if harness is Harness.codex:
-        return sources
-    for af in collect_agent_files(resolve_subagents_dir(transcript_path)):
-        if af.is_conversion_artifact:
-            continue
-        sources.append(
+        return [TranscriptSource(
+            agent_id=None,
+            path=transcript_path,
+            harness=harness,
+            paths=paths,
+        )]
+
+    def of_one_transcript(files: list[Path], agent_id: Optional[PrefixId]) -> list[TranscriptSource]:
+        return [
             TranscriptSource(
-                agent_id=PrefixId(af.agent_id) if af.agent_id else None,
-                path=af.path,
+                agent_id=agent_id,
+                path=file,
+                other_copies=tuple(other for other in files if other != file),
+                is_other_copy=rank > 0,
             )
-        )
+            for rank, file in enumerate(files)
+        ]
+
+    sources = of_one_transcript(
+        [transcript_path, *(path for path in held_at[1:] if path.exists())], None
+    )
+    for copies in agent_file_copies(held_at):
+        files = [af.path for af in copies if not af.is_conversion_artifact]
+        sources += of_one_transcript(files, PrefixId(copies[0].agent_id) or None)
     return sources
+
+
+class EachEntryOnce:
+    """Reads one session's sources without repeating what its copies share.
+
+    An entry keeps its uuid when a transcript is copied. Every copy is still read
+    as the separate history it is; only the entries already seen are passed over.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[Optional[str], set[str]] = {}
+
+    def of(
+        self, source: TranscriptSource, entries: Iterable[TranscriptEntry]
+    ) -> Iterator[tuple[int, TranscriptEntry]]:
+        """(index, entry) for the entries no earlier copy of this transcript had."""
+        if not source.other_copies:
+            yield from enumerate(entries)
+            return
+        seen = self._seen.setdefault(source.agent_id.full if source.agent_id else None, set())
+        here: set[str] = set()
+        for index, entry in enumerate(entries):
+            uuid = entry.uuid.full if isinstance(entry, BaseTranscriptEntry) else None
+            if uuid in seen:
+                continue
+            if uuid:
+                here.add(uuid)
+            yield index, entry
+        seen |= here
+
+
+def entries_only_in(path: Path, *shown: Path) -> int:
+    """How many conversation entries `path` has that none of `shown` does."""
+
+    def ids(transcript: Path) -> set[str]:
+        try:
+            return {
+                entry.uuid.full
+                for entry in load_transcript(transcript)
+                if isinstance(entry, SearchableEntry) and entry.uuid
+            }
+        except FileNotFoundError:
+            return set()  # only the session's agents are there
+
+    return len(ids(path).difference(*map(ids, shown)))
 
 
 def load_source_transcript(source: TranscriptSource) -> list[TranscriptEntry]:
@@ -211,6 +270,13 @@ class SessionInfo:
     # Harness provenance and the physical files composing this logical session.
     harness: Harness = Harness.claude
     paths: tuple[Path, ...] = ()
+    # The same session in other project directories; see SessionRef.copies. The
+    # facts above describe this copy alone.
+    copies: tuple[SessionRef, ...] = ()
+
+    @property
+    def held_at(self) -> list[Path]:
+        return [self.path, *(copy.path for copy in self.copies)]
 
     def __post_init__(self):
         if not isinstance(self.session_id, PrefixId):
@@ -234,7 +300,7 @@ class SessionInfo:
         try:
             return sum(
                 1
-                for sa in discover_subagents(self.path)
+                for sa in discover_subagents(*self.held_at)
                 if not sa.is_conversion_artifact
             )
         except OSError:
@@ -325,6 +391,7 @@ class SessionInfo:
             is_conversion_artifact=read_provenance(ref.path) is not None,
             harness=ref.harness,
             paths=ref.paths or (ref.path,),
+            copies=ref.copies,
         )
 
 
@@ -401,6 +468,8 @@ class MatchHit:
     context_before: list[TranscriptEntry]
     context_after: list[TranscriptEntry]
     agent_id: Optional[PrefixId] = None
+    # The file it is in, when that is not the copy of the transcript shown.
+    copy: Optional[Path] = None
 
 
 @dataclass
@@ -680,8 +749,9 @@ def triage(
         if session.is_conversion_artifact:
             continue
         hits = _Hits()
+        once = EachEntryOnce()
         for source in session_sources(session):
-            for entry in load_source_transcript(source):
+            for _, entry in once.of(source, load_source_transcript(source)):
                 if _is_searchable(entry, search_types) and _entry_matches(
                     entry, compiled, hide, errors_only
                 ):
@@ -731,7 +801,7 @@ _Accum = dict[int, dict[int, _Hits]]  # pattern -> session -> its matches
 def _tally(
     accum: _Accum,
     si: int,
-    entries: Iterable[TranscriptEntry],
+    entries: Iterable[tuple[int, TranscriptEntry]],
     agent_id: Optional[PrefixId],
     compiled: list[tuple[str, re.Pattern]],
     search_types: tuple[type, ...],
@@ -739,7 +809,7 @@ def _tally(
     errors_only: bool,
 ) -> None:
     """Count every pattern hit in `entries` into accum[pattern][session]."""
-    for entry in entries:
+    for _, entry in entries:
         if not _is_searchable(entry, search_types):
             continue
         for pi, (_, regex) in enumerate(compiled):
@@ -787,9 +857,10 @@ def triage_multi(
         if session.is_conversion_artifact:
             continue
         # Search the whole corpus: main transcript + every subagent body (#22).
+        once = EachEntryOnce()
         for source in session_sources(session):
             _tally(
-                accum, si, load_source_transcript(source), source.agent_id,
+                accum, si, once.of(source, load_source_transcript(source)), source.agent_id,
                 compiled, search_types, hide, errors_only,
             )
 
@@ -820,13 +891,14 @@ def triage_lines(
     for si, head in enumerate(sessions):
         if read_provenance(head.path) is not None:
             continue
+        once = EachEntryOnce()
         for source in session_sources(head.ref):
             files = source.paths or (source.path,)
             if not any(f in line_hits for f in files):
                 continue
             entries = provider_for(source.harness).load_entries_at(files, line_hits)
             _tally(
-                accum, si, entries, source.agent_id,
+                accum, si, once.of(source, entries), source.agent_id,
                 compiled, search_types, hide, errors_only,
             )
 
@@ -870,9 +942,10 @@ def search_multi(
 
         # Walk the whole corpus: main transcript + every subagent body (#22).
         # Context is drawn from within the same source the match came from.
+        once = EachEntryOnce()
         for source in session_sources(session):
             entries = load_source_transcript(source)
-            for idx, entry in enumerate(entries):
+            for idx, entry in once.of(source, entries):
                 if not _is_searchable(entry, search_types):
                     continue
                 for pi, (_, regex) in enumerate(compiled):
@@ -892,6 +965,7 @@ def search_multi(
                             context_before=before,
                             context_after=after,
                             agent_id=source.agent_id,
+                            copy=source.path if source.is_other_copy else None,
                         )
                     )
 
@@ -935,9 +1009,10 @@ def search(
             continue
         session_matches: list[MatchHit] = []
 
+        once = EachEntryOnce()
         for source in session_sources(session):
             entries = load_source_transcript(source)
-            for idx, entry in enumerate(entries):
+            for idx, entry in once.of(source, entries):
                 if not _is_searchable(entry, search_types):
                     continue
                 if not _entry_matches(entry, compiled, hide):
@@ -952,6 +1027,7 @@ def search(
                         context_before=before,
                         context_after=after,
                         agent_id=source.agent_id,
+                        copy=source.path if source.is_other_copy else None,
                     )
                 )
 
@@ -1001,7 +1077,7 @@ def get_turn_context(
     context: int = 3,
     hide: frozenset[str] = frozenset(),
     session_id: str | None = None,
-) -> tuple[SessionInfo | None, list[TranscriptEntry], Optional[PrefixId]]:
+) -> tuple[SessionInfo | None, list[TranscriptEntry], Optional[TranscriptSource]]:
     """Find a turn by UUID across sessions and return surrounding entries.
 
     Turn UUIDs are globally unique — session_id is optional and used only to
@@ -1009,8 +1085,8 @@ def get_turn_context(
     the main transcript or in any subagent body (#22), so the whole corpus is
     scanned per session.
 
-    Returns (session_info, entries, agent_id) where entries includes context and
-    agent_id names the subagent body the turn was found in (None for main).
+    Returns (session_info, entries, source) where entries includes context and
+    source is the transcript the turn was found in: the main one, or an agent's.
     """
     conv_types = conversation_types_for(hide)
 
@@ -1030,7 +1106,7 @@ def get_turn_context(
                 before, after = _get_context(entries, idx, context, conv_types, hide)
                 result = before + [entry] + after
 
-                return session, result, source.agent_id
+                return session, result, source
 
     return None, [], None
 
@@ -1053,7 +1129,9 @@ def browse_session_turns(
     if isinstance(transcript, Path):
         entries = load_transcript(transcript)
     else:
-        entries = load_source_transcript(session_sources(transcript)[0])
+        entries = provider_for(transcript.harness).load_transcript(
+            transcript.paths or (transcript.path,)
+        )
     conversation = [e for e in entries if isinstance(e, entry_types)]
     total = len(conversation)
 

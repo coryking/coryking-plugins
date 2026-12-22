@@ -5,7 +5,6 @@ import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -89,17 +88,31 @@ def session_info():
     )
 
 
+def serve_refs(monkeypatch, refs):
+    """Make discovery and lookup both answer from these refs."""
+    from cc_explorer.corpus import Corpus
+    from cc_explorer.utils import same_id
+
+    def find(cls, ids, projects=None, harnesses=None, agents=False):
+        return Corpus([r for r in refs if any(same_id(r.session_id.full, i) for i in ids)])
+
+    monkeypatch.setattr(
+        Corpus, "discover", classmethod(lambda cls, projects=None, harnesses=None: Corpus(list(refs)))
+    )
+    monkeypatch.setattr(Corpus, "find", classmethod(find))
+
+
 @contextmanager
 def patch_session_corpus(sessions):
     """Stub the corpus discovery + promotion seam with pre-built SessionInfos.
 
     Tool-layer tests hand this the SessionInfos they want the corpus to
-    contain; Corpus.discover serves matching filename refs and
+    contain; Corpus.discover and Corpus.find serve matching filename refs and
     SessionInfo.load promotes a ref back to its pre-built SessionInfo — no
     filesystem, no parse. Patched on the shared classes, so it covers every
     import site (mcp_server, search).
     """
-    from cc_explorer.corpus import Corpus, SessionRef
+    from cc_explorer.corpus import SessionRef
     from cc_explorer.utils import PrefixId
 
     refs = [
@@ -113,11 +126,9 @@ def patch_session_corpus(sessions):
     ]
     by_path = {s.path: s for s in sessions}
 
-    with patch.object(
-        Corpus,
-        "discover",
-        classmethod(lambda cls, projects=None, harnesses=None: Corpus(list(refs))),
-    ), patch.object(
-        SessionInfo, "load", classmethod(lambda cls, ref: by_path.get(ref.path))
-    ):
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        serve_refs(monkeypatch, refs)
+        monkeypatch.setattr(
+            SessionInfo, "load", classmethod(lambda cls, ref: by_path.get(ref.path))
+        )
         yield

@@ -39,7 +39,7 @@ from .remote import ANSWER_TOOL, FAN_OUT_TIMEOUT, LOCAL, HostUnavailable, Remote
 from .resolve import NotHere
 
 # How long a lookup stays on this machine before the others are asked as well.
-# Finding a session takes a few seconds; finding a Codex turn without its session
+# A session is found or missed well within this; finding a Codex turn without its session
 # can mean reading every chat here, which is too long to wait before asking.
 HEAD_START = 10.0
 

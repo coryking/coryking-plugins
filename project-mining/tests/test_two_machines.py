@@ -429,6 +429,18 @@ def test_a_chat_two_other_machines_hold_is_returned_once(machines):
     assert read["host"] in ("there", "copy")
 
 
+def test_another_machines_second_copy_can_be_read_from_here(machines):
+    alone = "bbbbbbbb-1111-4222-8333-444444444444"
+    _claude(machines.there, alone, {1: "shared", 2: "before parting"})
+    _claude(machines.there, alone, {1: "shared", 3: "after parting"}, cwd=f"{PROJECT}/nested")
+    [shown] = machines.call(("browse_session", {"session": alone}))
+    assert shown["host"] == "there" and "after parting" in str(shown["chats"])
+    [note] = shown["missing_history"]
+    path = note.split("session='")[1].split("'")[0]
+    [other] = machines.call(("browse_session", {"session": path}))
+    assert other["host"] == "there" and "before parting" in str(other["chats"])
+
+
 def test_the_session_asking_is_left_out_on_every_machine(machines):
     claude = {"patterns": ["needle"], "harnesses": ["claude"]}
     [left_out, kept, listed] = machines.call(

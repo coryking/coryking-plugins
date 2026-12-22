@@ -84,10 +84,14 @@ def test_codex_marker_hides_linked_worktree_and_inherited_sessions(tmp_path: Pat
     write(fork, fork, public, forked_from_id=private)
     write(inherited, inherited, public, history_base={"thread_id": fork})
     write(visible, visible, public)
-    assert len(provider.discover_sessions()) == 5
+    def looked_up():
+        return [sid for sid in (private, linked, fork, inherited, visible) if provider.find_sessions([sid])]
+
+    assert len(provider.discover_sessions()) == len(looked_up()) == 5
 
     (repo / ".cc-explorer-ignore").touch()
     assert [ref.session_id.full for ref in provider.discover_sessions()] == [visible]
+    assert looked_up() == [visible]
     usage = provider.discover_usage()
     assert [ref.session_id.full for ref in usage.sessions] == [visible]
     assert sum(coverage.discovered_sources for coverage in usage.roots) == 1

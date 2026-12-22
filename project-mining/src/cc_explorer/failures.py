@@ -42,7 +42,7 @@ from .models import (
     split_tool_name,
 )
 from .parser import load_transcript
-from .search import session_sources
+from .search import EachEntryOnce, session_sources
 from .utils import PrefixId, collapse_ws
 
 
@@ -341,7 +341,8 @@ def survey_failures(
         # conversion artifacts dropped. Intersect it with the rg hits rather
         # than re-deriving agent ids from filenames and re-reading provenance.
         hit_files = set(files)
-        for source in session_sources(ref.path):
+        once = EachEntryOnce()
+        for source in session_sources(ref):
             path = source.path
             if path not in hit_files:
                 continue
@@ -353,7 +354,7 @@ def survey_failures(
                     continue
 
             try:
-                entries = load_transcript(path)
+                entries = [e for _, e in once.of(source, load_transcript(path))]
             except Exception:
                 continue
             survey.transcripts_scanned += 1

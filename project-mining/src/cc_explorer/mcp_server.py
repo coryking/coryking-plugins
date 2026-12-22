@@ -13,10 +13,11 @@ import os
 import re
 import socket
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Annotated, Literal, Optional, TypeVar
+from typing import Annotated, Iterable, Literal, Optional, TypeVar
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -114,6 +115,7 @@ from .search import (
     SessionInfo,
     browse_session_turns,
     conversation_types_for,
+    entries_only_in,
     get_turn_context,
     promote_refs,
     search_multi,
@@ -122,6 +124,8 @@ from .search import (
     triage_multi,
 )
 from .subagents import (
+    AgentFile,
+    agent_file_copies,
     collect_agent_files,
     discover_subagents,
     extract_agent_tool_audit,
@@ -516,11 +520,11 @@ def _resolve_session(
 ) -> SessionInfo:
     """Resolve a session id/prefix and promote exactly that one session.
 
-    The common path for session-keyed tools: discovery is filename-only
-    (Corpus.discover + narrow_to_ids — no transcript parse), ambiguity raises
-    with the candidate projects listed, and only the resolved ref is parsed.
+    The common path for session-keyed tools: `Corpus.find` goes by filename (no
+    transcript parse), ambiguity raises with the candidate projects listed, and
+    only the resolved ref is parsed.
     """
-    corpus = Corpus.discover(projects, harnesses=harnesses).narrow_to_ids([session])
+    corpus = Corpus.find([session], projects, harnesses)
     ref = resolve_unique_ref(corpus.refs, session)
     info = SessionInfo.load(ref)
     if info is None:
@@ -528,24 +532,64 @@ def _resolve_session(
     return info
 
 
+def _note_other_copies(shown: Path, others: Iterable[Path], what: str = "chat") -> None:
+    """Say what the copies of a transcript hold that the one shown does not.
+
+    Copies part ways when a session is carried on from an imported transcript.
+    Joining them would tell of a conversation nobody had, so one is shown and the
+    others are named here. A copy that adds nothing is not worth a sentence.
+    """
+    here = socket.gethostname().split(".")[0]
+    host = f", host={here!r}" if os.environ.get(ANSWERING) else ""
+    for other in others:
+        if extra := entries_only_in(other, shown):
+            coverage.note(
+                f"Warning: this {what} has another copy on {here} that went its own way, with "
+                f"{extra} entries not shown here. Read it with "
+                f"browse_session(session={str(other)!r}{host}).",
+                logged=False,
+            )
+
+
+def _find_copy(
+    path: Path, projects: list[str] | None, harnesses: list[str] | None
+) -> tuple[SessionRef, AgentFile | None] | None:
+    """The session or agent whose transcript is exactly this file.
+
+    Found by the id in its name like any other, so a path opens nothing that an
+    id would not.
+    """
+    agent_id = path.stem.removeprefix("agent-") if path.name.startswith("agent-") else None
+    corpus = Corpus.find([agent_id or path.stem], projects, harnesses, agents=bool(agent_id))
+    for ref in corpus.refs:
+        if agent_id:
+            for files in agent_file_copies(ref.held_at):
+                if file := next((f for f in files if f.path == path), None):
+                    return ref, file
+        for copy in (ref, *ref.copies):
+            if copy.path == path:
+                others = tuple(c for c in (replace(ref, copies=()), *ref.copies) if c.path != path)
+                return replace(copy, copies=others), None
+    return None
+
+
 def _resolve_browsable_artifact(
     session: str, corpus: Corpus
-) -> tuple[PrefixId, Path, str | None, str | None] | None:
-    """Resolve an agent id to (id, transcript path, project, worktree).
+) -> tuple[PrefixId, Path, list[Path], str | None, str | None] | None:
+    """Resolve an agent id to (id, transcript path, other copies, project, worktree).
 
     `browse_session` resolves real SESSIONS by ref, but a convert_session
     artifact is often a SUBAGENT whose id names no session file — and
     rewind_transcript points users at browse_session to read the cut turn off
     the artifact. So when the id isn't a session we fall through to here: the
-    same filename-only resolver rewind/delete use (`Corpus.narrow_to_artifact_ids`
+    same filename-only resolver rewind/delete use (`Corpus.find(agents=True)`
     + `resolve_artifacts`, NO transcript parse), which resolves the id to a
     subagent transcript path — the identity fields browse_session needs, so the
     agent transcript browses exactly like a session. Returns None when the id
     resolves to no subagent (the caller keeps the original "no session
     matching" error).
     """
-    narrowed = corpus.narrow_to_artifact_ids([session])
-    _, kind, full_id, path = resolve_artifacts([session], narrowed.refs)[0]
+    _, kind, full_id, path = resolve_artifacts([session], corpus.refs)[0]
     if kind != "subagent" or path is None:
         return None
     # The PARENT session holding this agent: its transcript dir (`<id>.jsonl`
@@ -553,12 +597,18 @@ def _resolve_browsable_artifact(
     # (`<encoded>/<id>/subagents/agent-*.jsonl`). Match on that session dir, not
     # `r.path.parent` (the encoded PROJECT dir), which every session in the project
     # shares — so we surface the holding session's own project AND worktree.
-    holding = next(
-        (r for r in narrowed.refs if r.path.with_suffix("") in path.parents), None
+    copies = [copy for ref in corpus.refs for copy in (ref, *ref.copies)]
+    holding = next((c for c in copies if c.path.with_suffix("") in path.parents), None)
+    files = next(
+        files
+        for ref in corpus.refs
+        for files in agent_file_copies(ref.held_at)
+        if any(file.path == path for file in files)
     )
     return (
         PrefixId(full_id),
         path,
+        [file.path for file in files if file.path != path],
         holding.project_path if holding else None,
         holding.worktree if holding else None,
     )
@@ -840,6 +890,10 @@ def list_project_sessions(
     sessions = [s for s in sessions if s.stats.tool_use_count >= min_tools]
     sessions = [s for s in sessions if s.agents_present >= min_agents]
     sessions = _started_by(sessions, before)
+    for s in sessions:
+        _note_other_copies(
+            s.path, (copy.path for copy in s.copies), f"listed chat {s.session_id.full}"
+        )
 
     return SessionRecords.of(sessions, _current_session_id(), unknown)
 
@@ -1118,7 +1172,7 @@ def grep_sessions(
 
     hide_set = _parse_hide_or_raise(hide)
     _check_errors_only(errors_only, hide_set)
-    corpus = Corpus.discover(projects, harnesses=harnesses).narrow_to_ids(sessions)
+    corpus = Corpus.find(sessions, projects, harnesses)
 
     # Resolve each session prefix to a ref, preserving input order, and promote
     # only the resolved refs. Ambiguous prefixes (matching >1 distinct session
@@ -1228,7 +1282,7 @@ def read_turn(
         candidates = corpus.candidate_refs([re.escape(turn)])
         sessions = promote_refs(candidates)
 
-    session_info, entries, agent_id = get_turn_context(
+    session_info, entries, source = get_turn_context(
         sessions, turn, context, hide=hide_set, session_id=target_session_id
     )
     if not entries and not session:
@@ -1243,7 +1297,7 @@ def read_turn(
             if ref.harness is Harness.codex and provider.has_turn(ref.paths, turn)
         )
         for ref in holding:
-            session_info, entries, agent_id = get_turn_context(
+            session_info, entries, source = get_turn_context(
                 promote_refs([ref]), turn, context, hide=hide_set
             )
             if entries:
@@ -1252,9 +1306,11 @@ def read_turn(
     if not entries:
         # In a chat that is here, a missing turn is missing everywhere.
         raise (ToolError if session else NotHere)(f"Turn {turn} not found")
+    assert source is not None  # it is where the entries came from
+    _note_other_copies(source.path, source.other_copies, "agent" if source.agent_id else "chat")
 
     return ReadTurnResponse.from_entries(
-        session_info, turn, entries, truncate=truncate, hide=hide_set, agent_id=agent_id
+        session_info, turn, entries, truncate=truncate, hide=hide_set, agent_id=source.agent_id
     )
 
 
@@ -1263,7 +1319,7 @@ def browse_session(
     session: Annotated[
         str,
         Field(
-            description="Session ID or prefix — also accepts a convert_session artifact's agent id, so you can browse a converted subagent's transcript (e.g. to read a turn UUID off it before rewind_transcript). Use list_project_sessions / list_session_agents to find IDs."
+            description="Session ID or prefix — also accepts a convert_session artifact's agent id, so you can browse a converted subagent's transcript (e.g. to read a turn UUID off it before rewind_transcript), or the transcript path a result names for another copy. Use list_project_sessions / list_session_agents to find IDs."
         ),
     ],
     projects: ProjectsParam = None,
@@ -1323,20 +1379,33 @@ def browse_session(
     # (rewind_transcript points users here to read its cut turn). Both paths
     # are filename-only — browsing needs the transcript path and identity
     # fields, never a promoted SessionInfo.
-    corpus = Corpus.discover(projects, harnesses=harnesses)
-    ref = resolve_unique_ref_or_none(corpus.narrow_to_ids([session]).refs, session)
-    if ref is not None:
-        browse_id, browse_path = ref.session_id, ref.path
-        project_path, worktree = ref.project_path, ref.worktree
+    ref: SessionRef | None
+    browse_source: SessionRef | Path
+    if session.endswith(".jsonl"):
+        # One particular copy, named by its file. The caller chose it, so there
+        # is nothing to say about the others.
+        if (found := _find_copy(Path(session), projects, harnesses)) is None:
+            raise NotHere(f"No session or agent transcript at: {session}")
+        ref, agent_file = found
+        browse_source = agent_file.path if agent_file else ref
+        browse_id = PrefixId(agent_file.agent_id) if agent_file else ref.session_id
+        project_path, worktree, browse_harness = ref.project_path, ref.worktree, ref.harness
+    elif ref := resolve_unique_ref_or_none(
+        Corpus.find([session], projects, harnesses).refs, session
+    ):
         browse_source = ref
+        browse_id, project_path, worktree = ref.session_id, ref.project_path, ref.worktree
         browse_harness = ref.harness
+        _note_other_copies(ref.path, (copy.path for copy in ref.copies))
     else:
-        artifact = _resolve_browsable_artifact(session, corpus)
+        artifact = _resolve_browsable_artifact(
+            session, Corpus.find([session], projects, harnesses, agents=True)
+        )
         if artifact is None:
             raise NotHere(f"No session matching: {session}")
-        browse_id, browse_path, project_path, worktree = artifact
-        browse_source = browse_path
+        browse_id, browse_source, others, project_path, worktree = artifact
         browse_harness = Harness.claude
+        _note_other_copies(browse_source, others, "agent")
 
     base_types = ENTRY_TYPE_MAP[role]
     entry_types = conversation_types_for(hide_set, base_types)
@@ -1381,7 +1450,7 @@ def list_session_agents(
     """List Claude children, including workflow-orchestrated agents, with dispatch/result availability and tool counts. A dispatch-only record does not establish execution; inspect get_agent_detail for prompt, result and trace. Use usage reports for token accounting."""
     target = _resolve_session(session, projects)
 
-    agents = discover_subagents(target.path)
+    agents = discover_subagents(*target.held_at)
 
     output_dir = Path(task_output_dir).expanduser() if task_output_dir else None
     resolve_output_files(agents, output_dir)
@@ -1443,7 +1512,7 @@ def get_agent_detail(
                 f"pass at least {MIN_ID_LEN} chars, or scope with `session` to "
                 f"search within one session."
             )
-        corpus = Corpus.discover(projects).narrow_to_artifact_ids(agent_ids)
+        corpus = Corpus.find(agent_ids, projects, [Harness.claude.value], agents=True)
         sessions = promote_refs(corpus.refs)
 
     output_dir = Path(task_output_dir).expanduser() if task_output_dir else None
@@ -1456,6 +1525,10 @@ def get_agent_detail(
             not_found.append(aid)
             continue
 
+        _note_other_copies(
+            Path(found.output_file_resolved), found.other_transcripts,
+            f"agent {found.agent_id.full}",
+        )
         resolve_output_files([found], output_dir)
         entries_map = scan_output_file_stats([found], keep_entries=trace)
 
@@ -1474,7 +1547,7 @@ def get_agent_detail(
 def _find_agent(sessions, agent_id: str):
     """Search for an agent across sessions by ID prefix."""
     for s in sessions:
-        agents = discover_subagents(s.path)
+        agents = discover_subagents(*s.held_at)
         for sa in agents:
             if matches_id(sa, agent_id):
                 return sa, s
@@ -1514,7 +1587,7 @@ def audit_session_tools(
     """
     target = _resolve_session(session, projects)
 
-    agents = discover_subagents(target.path)
+    agents = discover_subagents(*target.held_at)
     if not agents:
         raise ToolError(f"Session {session} dispatched no subagents")
 
@@ -1535,6 +1608,9 @@ def audit_session_tools(
         if not sa.agent_id or sa.agent_id not in entries_map:
             continue
 
+        _note_other_copies(
+            Path(sa.output_file_resolved), sa.other_transcripts, f"agent {sa.agent_id.full}"
+        )
         entries = entries_map[sa.agent_id]
         calls, tool_counts, error_count = extract_agent_tool_audit(
             entries, tool_name_filter=tool_name_filter, truncate=truncate
@@ -1723,8 +1799,7 @@ def _resolve_session_ref_for_convert(
     `src_project` when given; otherwise searches all projects. Ambiguous
     prefixes raise with the candidate projects listed.
     """
-    projects = [src_project] if src_project else None
-    corpus = Corpus.discover(projects).narrow_to_ids([src_id])
+    corpus = Corpus.find([src_id], [src_project] if src_project else None)
     return resolve_unique_ref(corpus.refs, src_id)
 
 
@@ -1761,28 +1836,29 @@ def _transcript_version(path: Path) -> str:
 
 
 def _resolve_agent_for_convert(src_id: str, src_project: str | None):
-    """Resolve an agent id/prefix to (AgentFile, holding SessionRef), or raise.
+    """Resolve an agent id/prefix to (AgentFile, holding SessionRef, the paths of
+    the agent's other copies), or raise.
 
-    Narrows to the holding session(s) by filename FIRST (`narrow_to_artifact_ids`
+    Finds the holding session(s) by filename FIRST (`Corpus.find(agents=True)`
     — a pure glob), then walks only those sessions' subagents dirs. A prefix
     matching agent files in more than one distinct full id raises with the
     holding projects listed, mirroring session-prefix ambiguity handling. No
     transcript is ever parsed.
     """
     proj_sel = [src_project] if src_project else None
-    corpus = Corpus.discover(proj_sel).narrow_to_artifact_ids([src_id])
+    corpus = Corpus.find([src_id], proj_sel, [Harness.claude.value], agents=True)
 
-    matches: list[tuple] = []  # (AgentFile, SessionRef)
+    matches: list[tuple[AgentFile, SessionRef, list[Path]]] = []
     for r in corpus.refs:
-        for af in collect_agent_files(resolve_subagents_dir(r.path)):
+        for af, *others in agent_file_copies(r.held_at):
             if af.agent_id and PrefixId(af.agent_id) == src_id:
-                matches.append((af, r))
+                matches.append((af, r, [other.path for other in others]))
 
     if not matches:
         raise ToolError(f"No subagent matching: {src_id}")
-    distinct = {af.agent_id for af, _ in matches}
+    distinct = {af.agent_id for af, _, _ in matches}
     if len(distinct) > 1:
-        where = ", ".join(sorted({r.project_path or "?" for _, r in matches}))
+        where = ", ".join(sorted({r.project_path or "?" for _, r, _ in matches}))
         raise ToolError(
             f"Agent prefix {src_id!r} is ambiguous — it matches {len(distinct)} "
             f"distinct agents (in: {where}). Pass a longer id or scope with src_project."
@@ -1866,11 +1942,13 @@ def convert_session(
                 result, TranscriptStats(context_tokens=result.copy_context_tokens or 0)
             )
 
+        _note_other_copies(src.path, (copy.path for copy in src.copies))
+
         # Subagents the SOURCE session ran are NOT copied — their results already
         # appear inline. Report the count so the caller knows context was folded in.
         # Conversion artifacts are excluded — they are copies, not dispatched runs.
         nested = sum(
-            1 for sa in discover_subagents(src.path)
+            1 for sa in discover_subagents(*src.held_at)
             if not sa.is_conversion_artifact
         )
 
@@ -1890,7 +1968,8 @@ def convert_session(
         return ConvertSessionResponse.from_result(result, src_stats)
 
     # subagent_to_session
-    af, holding = _resolve_agent_for_convert(src_id, src_project)
+    af, holding, others = _resolve_agent_for_convert(src_id, src_project)
+    _note_other_copies(af.path, others, "agent")
     agent_full = af.agent_id
 
     dest_proj_path = (
@@ -1972,7 +2051,7 @@ def _resolve_artifact_for_rewind(
     minimum-id-length floor — an in-place mutation must not fire on a sloppy
     prefix — and raises on an ambiguous prefix with the candidates listed.
 
-    Resolution is filename-only end to end (`narrow_to_artifact_ids` +
+    Resolution is filename-only end to end (`Corpus.find(agents=True)` +
     `resolve_artifacts`): parsing every transcript just to resolve one id is a
     full-corpus read that times out the MCP call mid-mutation (and even one
     busy project's parse is multi-second). An id that matches no filename still
@@ -1980,7 +2059,7 @@ def _resolve_artifact_for_rewind(
     authority for both the too-short guard and the no-match message.
     """
     proj_sel = [src_project] if src_project else None
-    corpus = Corpus.discover(proj_sel).narrow_to_artifact_ids([src_id])
+    corpus = Corpus.find([src_id], proj_sel, agents=True)
     _, kind, full_id, path = resolve_artifacts([src_id], corpus.refs)[0]
     if not kind or path is None:
         raise ToolError(f"No session or subagent matching: {src_id}")
@@ -2120,7 +2199,7 @@ def delete_conversions(
     # transcript (the full-corpus-parse hazard rewind hit). Ids that match
     # nothing by name fall through to resolve_artifacts as no-match
     # placeholders and are refused per-id below.
-    corpus = Corpus.discover(None).narrow_to_artifact_ids(ids)
+    corpus = Corpus.find(ids, agents=True)
     resolved = resolve_artifacts(ids, corpus.refs)
 
     for raw_id, kind, full_id, path in resolved:

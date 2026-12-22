@@ -1,12 +1,11 @@
 """Tests for cross-project session resolution safety.
 
-When `projects` is omitted, session-keyed tools span the whole corpus. Three
+When `projects` is omitted, session-keyed tools span the whole corpus. Two
 guarantees this exercises, now at the corpus/resolve layer:
 - ambiguous short prefixes raise instead of silently resolving to one session
 - pooling de-dupes by session_id (so an explicit list naming two worktrees of
   one repo doesn't double-count)
-- the holding session is located by filename identity alone (Corpus.discover +
-  narrow_to_ids — load_conversations listings, no transcript parse).
+Finding the holding session is Corpus.find's job; see test_session_lookup.py.
 """
 
 from pathlib import Path
@@ -134,24 +133,3 @@ def test_discover_dedups_by_session_id(monkeypatch):
     corpus = Corpus.discover(["/repo", "/repo/wt"])
     assert len(corpus.refs) == 1
     assert corpus.refs[0].project_path == "/repo"
-
-
-# --- narrow_to_ids (cheap locator) ----------------------------------------------
-
-
-def test_narrow_to_ids_locates_holding_session(monkeypatch):
-    monkeypatch.setattr(
-        corpus_mod, "resolve_projects", lambda projects=None: ["/a", "/b"]
-    )
-    convs = {
-        "/a": {PrefixId(ID_A): ConversationRef(path=Path(f"/tmp/{ID_A}.jsonl"), worktree=None)},
-        "/b": {PrefixId(ID_B): ConversationRef(path=Path(f"/tmp/{ID_B}.jsonl"), worktree=None)},
-    }
-    monkeypatch.setattr(claude_provider_mod, "load_conversations", lambda p: convs[p])
-
-    corpus = Corpus.discover(None)
-    # Query by 8-char prefix of ID_A → only /a's session matches.
-    narrowed = corpus.narrow_to_ids(["aaaaaaaa"])
-    assert [r.project_path for r in narrowed.refs] == ["/a"]
-    # A prefix nobody has → empty (caller turns this into a "no session" error).
-    assert corpus.narrow_to_ids(["cccccccc"]).refs == []

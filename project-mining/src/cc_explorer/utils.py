@@ -3,7 +3,34 @@
 from __future__ import annotations
 
 import textwrap
-from typing import Any
+import threading
+import time
+from collections.abc import Callable
+from typing import Any, Generic, Hashable, TypeVar
+
+T = TypeVar("T")
+
+
+class SharedScan(Generic[T]):
+    """Lets simultaneous callers share one scan of the disk, never an old one.
+
+    A caller only gets a scan that began after it asked, so whatever was on disk
+    when it asked is in its answer. A burst therefore costs at most two scans:
+    the one already running when most of it arrived, and the next. A scan that
+    fails is its own caller's failure; the next one waiting starts afresh.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latest: tuple[Hashable, float, T] | None = None
+
+    def get(self, key: Hashable, scan: Callable[[], T]) -> T:
+        asked = time.monotonic()
+        with self._lock:
+            if self._latest is None or self._latest[0] != key or self._latest[1] <= asked:
+                began = time.monotonic()
+                self._latest = (key, began, scan())
+            return self._latest[2]
 
 
 def smart_truncate(text: str, width: int, placeholder: str = "...") -> str:
@@ -42,6 +69,13 @@ def collapse_ws(text: str, limit: int) -> str:
     """
     return " ".join(text[: limit * _COLLAPSE_SLACK].split())[:limit]
 
+
+
+def same_id(a: str, b: str) -> bool:
+    """Whether two ids name the same thing, when either may be a prefix."""
+    if len(a) >= 36 and len(b) >= 36:
+        return a == b
+    return a.startswith(b) or b.startswith(a)
 
 
 class PrefixId(str):
@@ -96,10 +130,7 @@ class PrefixId(str):
             return NotImplemented
         a = self.full
         b = other.full if isinstance(other, PrefixId) else other
-        if len(a) < 36 or len(b) < 36:
-            short, long = (a, b) if len(a) <= len(b) else (b, a)
-            return long.startswith(short)
-        return a == b
+        return same_id(a, b)
 
     def __ne__(self, other) -> bool:
         result = self.__eq__(other)
