@@ -367,6 +367,10 @@ class MatchBlock(SparseModel):
         default=None,
         description="Subagent body this match came from (a `subagents/agent-*.jsonl` transcript). Absent when the match is in the main session transcript. Pass it to get_agent_detail to inspect that agent.",
     )
+    copy_path: str | None = Field(
+        default=None,
+        description="Set when this match is only in another copy of the transcript, a separate history from the one browse_session shows for the id. Pass it to browse_session as `session` to read that copy.",
+    )
     before: list[str] = Field(
         default_factory=list,
         description="Context turns before the match (pipe-delimited entry lines).",
@@ -530,6 +534,7 @@ class GrepSessionResponse(SparseModel):
                 match_blocks.append(
                     MatchBlock(
                         agent=match.agent_id,
+                        copy_path=str(match.copy) if match.copy else None,
                         before=before,
                         match=match_line,
                         after=after,

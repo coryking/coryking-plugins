@@ -27,19 +27,21 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Protocol, Sequence
+from typing import Callable, Iterable, Optional, Protocol, Sequence
 
 import orjson
 
 from . import logs
 from ._project_visibility import is_hidden_path
-from .parser import report_damaged
+from ._claude_paths import encodes
+from .parser import best_copy_first, report_damaged
 from .providers import Harness, parse_harnesses, providers_for
-from .providers.base import project_identity
+from .providers.base import ProviderSession, project_identity
+from .providers.claude import ClaudeProvider
 from .providers.codex import CodexProvider
 from .rollouts import RolloutDamaged, open_rollout, readable_in_place, stat_rollout
 from .subagents import resolve_subagents_dir
@@ -182,9 +184,14 @@ def _cwd_from_transcripts(jsonls: list[Path], scan_lines: int = 20) -> Optional[
     transcript. Entries carry `cwd` (BaseTranscriptEntry); leading lines are
     sometimes summaries without one, so scan the first `scan_lines` of each file
     in deterministic (sorted) order until a 'cwd' key turns up. Cheap by design:
-    first parsable cwd wins, no full parse.
+    no full parse, and normally the first cwd ends it.
+
+    A transcript imported from another directory records that one's cwd, so a cwd
+    the directory's name encodes is preferred over the first.
     """
+    first: Optional[str] = None
     for jsonl in jsonls:
+        directory = jsonl.parents[2] if "subagents" in jsonl.parts else jsonl.parent
         try:
             with open(jsonl, "r", encoding="utf-8", errors="replace") as f:
                 for _ in range(scan_lines):
@@ -200,10 +207,12 @@ def _cwd_from_transcripts(jsonls: list[Path], scan_lines: int = 20) -> Optional[
                         continue
                     cwd = data.get("cwd") if isinstance(data, dict) else None
                     if isinstance(cwd, str) and cwd:
-                        return cwd
+                        if encodes(directory.name, cwd):
+                            return cwd
+                        first = first or cwd
         except OSError:
             continue
-    return None
+    return first
 
 
 def discover_projects(harnesses: Optional[list[str]] = None) -> list[ProjectInfo]:
@@ -328,6 +337,9 @@ class TranscriptSource:
     path: Path
     harness: Harness = Harness.claude
     paths: tuple[Path, ...] = ()
+    # The same transcript's other files, and whether this one ranks behind them.
+    other_copies: tuple[Path, ...] = ()
+    is_other_copy: bool = False
 
 
 @dataclass(frozen=True)
@@ -346,9 +358,20 @@ class SessionRef:
     worktree: Optional[str] = None
     harness: Harness = Harness.claude
     paths: tuple[Path, ...] = ()
+    # The same Claude session in other project directories (`best_copy_first`).
+    # They can hold turns and agents this one lacks, so searches cover them all;
+    # `path` is the one shown when a conversation is read in order.
+    copies: tuple["SessionRef", ...] = ()
+    # Copies outside the projects asked for: not searched, only mentioned.
+    elsewhere: tuple["SessionRef", ...] = ()
+
+    @property
+    def held_at(self) -> list[Path]:
+        """This transcript's path and its copies'."""
+        return [self.path, *(copy.path for copy in self.copies)]
 
     def transcript_files(self) -> list[Path]:
-        """The main transcript plus every on-disk subagent transcript.
+        """Every copy's main transcript plus every on-disk subagent transcript.
 
         A pure filename walk (no meta.json or provenance reads — this feeds the
         raw-byte prefilter, which may over-include; conversion artifacts are
@@ -356,11 +379,58 @@ class SessionRef:
         """
         if self.harness is Harness.codex:
             return list(self.paths or (self.path,))
-        files = [self.path]
-        subdir = resolve_subagents_dir(self.path)
-        if subdir.is_dir():
-            files.extend(sorted(subdir.rglob("agent-*.jsonl")))
+        files = [self.path, *(copy.path for copy in self.copies if copy.path.exists())]
+        for path in self.held_at:
+            subdir = resolve_subagents_dir(path)
+            if subdir.is_dir():
+                files.extend(sorted(subdir.rglob("agent-*.jsonl")))
         return files
+
+
+def _one_ref_each(sessions: Iterable[ProviderSession]) -> list[SessionRef]:
+    """One ref per session id, whose copies are folded into it."""
+    held: dict[tuple[Harness, str], list[SessionRef]] = {}
+    for session in sessions:
+        held.setdefault((session.harness, session.session_id.full), []).append(
+            SessionRef(
+                session_id=session.session_id,
+                path=session.path,
+                paths=session.paths,
+                project_path=session.project_path,
+                worktree=session.worktree,
+                harness=session.harness,
+            )
+        )
+    refs: list[SessionRef] = []
+    for copies in held.values():
+        # Of equally good copies the main worktree's leads, whatever order the
+        # disk listed them in.
+        best, *others = best_copy_first(
+            sorted(copies, key=lambda c: (c.worktree is not None, c.project_path))
+        )
+        refs.append(replace(best, copies=tuple(others)))
+    return refs
+
+
+def _shown_within(refs: Iterable[SessionRef], in_scope: Callable[[SessionRef], bool]) -> list[SessionRef]:
+    """The refs in scope: those with any copy that is, shown as that copy.
+
+    Its copies out of scope become `elsewhere`. When all that is in scope is a
+    session's agents, `path` does not exist.
+    """
+    within = []
+    for ref in refs:
+        copies = [replace(ref, copies=()), *ref.copies]
+        scoped = [copy for copy in copies if in_scope(copy)]
+        if not scoped:
+            continue
+        shown = next((copy for copy in scoped if copy.path.exists()), scoped[0])
+        within.append(replace(
+            shown,
+            copies=tuple(copy for copy in scoped if copy is not shown),
+            elsewhere=tuple(copy for copy in copies if copy not in scoped),
+        ))
+    return within
 
 
 @dataclass
@@ -377,30 +447,85 @@ class Corpus:
     ) -> "Corpus":
         """Every session across the selected projects (omit/empty ⇒ all projects).
 
-        Pools across git worktrees per project (load_conversations) and
-        de-duplicates by full session id across projects, guarding the case
-        where an explicit `projects` list names two worktrees of the same repo.
+        Pools across git worktrees per project (load_conversations). One session
+        is one ref however many directories hold it, with the rest as `copies`.
         """
-        refs: list[SessionRef] = []
         selected_projects = resolve_projects(projects)
-        seen: set[tuple[Harness, str]] = set()
-        for provider in providers_for(harnesses):
-            for provider_ref in provider.discover_sessions(selected_projects):
-                key = (provider.harness, provider_ref.session_id.full)
-                if key in seen:
-                    continue
-                seen.add(key)
-                refs.append(
-                    SessionRef(
-                        session_id=provider_ref.session_id,
-                        path=provider_ref.path,
-                        paths=provider_ref.paths,
-                        project_path=provider_ref.project_path,
-                        worktree=provider_ref.worktree,
-                        harness=provider.harness,
-                    )
-                )
+        refs = _one_ref_each(
+            session
+            for provider in providers_for(harnesses)
+            for session in provider.discover_sessions(selected_projects)
+        )
+        if projects:
+            # The listing is already in scope; the copies it led to may not be.
+            def in_scope(copy: SessionRef) -> bool:
+                return copy.project_path in selected_projects
+
+            refs = [
+                shown
+                for ref in refs
+                for shown in (_shown_within([ref], in_scope) if ref.copies else [ref])
+            ]
         return cls(refs)
+
+    @classmethod
+    def find(
+        cls,
+        ids: Sequence[str],
+        projects: Optional[Sequence[str]] = None,
+        harnesses: Optional[list[str]] = None,
+        agents: bool = False,
+        only_there: bool = False,
+    ) -> "Corpus":
+        """The sessions with these ids or prefixes, read straight from disk.
+
+        Ids name files, so finding a chat never needs the list of all of them,
+        which takes seconds. Nothing is remembered between calls that could hide
+        a chat created, moved or deleted since.
+
+        `agents` also takes subagent ids and yields the sessions holding them.
+        Ids shorter than MIN_ID_LEN never match an agent; `resolve.py` raises the
+        error about them.
+
+        `projects` says which session is meant. All of it is then in the answer,
+        wherever its copies are, led by the copy in those projects. With
+        `only_there`, as for a file about to be changed, the others stay
+        `elsewhere`.
+        """
+        names = {p for p in projects or () if _is_project_name(p)}
+        paths = {settle_project(p) for p in projects or ()} - names
+        # A name covers every project that has it, and ~/projects/<name>.
+        paths |= {settle_project(str(Path.home() / "projects" / name)) for name in names}
+
+        wanted = list(ids)
+        found: list[ProviderSession] = []
+        for provider in providers_for(harnesses):
+            holding = (
+                provider.sessions_running([i for i in wanted if len(i) >= MIN_ID_LEN])
+                if agents and isinstance(provider, ClaudeProvider)
+                else []
+            )
+            found += provider.find_sessions([*wanted, *holding], sorted(paths))
+            # A full id names one session, so no other harness has it.
+            exact = {session.session_id.full for session in found}
+            wanted = [i for i in wanted if i not in exact]
+            if not wanted:
+                break
+        refs = _one_ref_each(found)
+        if not projects:
+            return cls(refs)
+        within = _shown_within(
+            refs, lambda ref: ref.project_path in paths or Path(ref.project_path).name in names
+        )
+        if only_there:
+            return cls(within)
+        whole = []
+        for ref in within:
+            shown, *others = [replace(ref, copies=(), elsewhere=()), *ref.copies, *ref.elsewhere]
+            if not shown.path.exists():  # that project has only its agents
+                shown, *others = best_copy_first([shown, *others])
+            whole.append(replace(shown, copies=tuple(others)))
+        return cls(whole)
 
     def written_since(self, after: datetime) -> "Corpus":
         """Refs still being written at or after `after`, subagents included.
@@ -437,49 +562,6 @@ class Corpus:
                 return 0.0
 
         return Corpus(sorted(self.refs, key=written, reverse=True))
-
-    def narrow_to_ids(self, ids: Sequence[str]) -> "Corpus":
-        """Refs whose session id matches any of the given ids/prefixes."""
-        wanted = [PrefixId(i) for i in ids]
-        return Corpus([r for r in self.refs if any(r.session_id == w for w in wanted)])
-
-    def narrow_to_artifact_ids(self, ids: Sequence[str]) -> "Corpus":
-        """Refs matching an id as a SESSION id or HOLDING an agent file for it.
-
-        An agent id matches `<session>/subagents/**/agent-<id>*.jsonl` by pure
-        filesystem walk (agent files are `agent-a…` so a session uuid never
-        collides). One recursive glob per encoded project dir covers every id
-        at once — the agent files it yields carry their session dir as the
-        first path component, so ids prefix-match in Python with no per-session
-        globbing. Ids shorter than MIN_ID_LEN are skipped here (the resolver
-        raises its own too-short error).
-        """
-        session_matches = self.narrow_to_ids(ids).refs
-        out = list(session_matches)
-        by_session = set(session_matches)
-
-        wanted = [i for i in ids if len(i) >= MIN_ID_LEN]
-        if not wanted:
-            return Corpus(out)
-
-        by_dir: dict[Path, list[SessionRef]] = {}
-        for r in self.refs:
-            by_dir.setdefault(r.path.parent, []).append(r)
-
-        for enc, dir_refs in by_dir.items():
-            hit_stems: set[str] = set()
-            for f in enc.glob("*/subagents/**/agent-*.jsonl"):
-                agent_id = f.name[len("agent-") : -len(".jsonl")]
-                if any(agent_id.startswith(i) for i in wanted):
-                    hit_stems.add(f.relative_to(enc).parts[0])
-            if not hit_stems:
-                continue
-            out.extend(
-                r
-                for r in dir_refs
-                if r not in by_session and r.path.stem in hit_stems
-            )
-        return Corpus(out)
 
     def matching_files(
         self, raw_patterns: Sequence[str]

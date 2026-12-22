@@ -30,8 +30,17 @@ from ..models import (
 )
 from ..parser import report_damaged, report_unreadable
 from ..rollouts import RolloutDamaged, open_rollout, rollout_id, rollout_names, stat_rollout
-from ..utils import PrefixId
+from ..utils import PrefixId, SharedScan, same_id
 from .base import Harness, ProviderSession, project_identity as shared_project_identity
+
+# A rollout's header with what identified the file it was read from: one entry per
+# rollout on disk. Reading them all takes seconds and few ever change.
+_Stamp = tuple[int, int, int]
+_headers: dict[str, tuple[_Stamp, "_RolloutMeta"]] = {}
+
+# Session headers can carry the model's instructions and tool definitions, which
+# are most of their size and nothing here reads.
+_UNREAD_HEADER_FIELDS = ("base_instructions", "dynamic_tools")
 
 
 @dataclass(frozen=True)
@@ -43,7 +52,7 @@ class _RolloutMeta:
     history_base_id: str | None
     history_base_offset: int | None
     history_start_ordinal: int | None
-    payload: dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)  # less the model's instructions
 
     @property
     def parent_thread_id(self) -> str | None:
@@ -62,6 +71,10 @@ class _RolloutMeta:
         return url if isinstance(url, str) else None
 
 
+def _stamp(stat: os.stat_result) -> _Stamp:
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def rollout_identity(
     metas: Iterable[_RolloutMeta],
 ) -> Callable[[str], tuple[str, str | None]]:
@@ -71,27 +84,64 @@ def rollout_identity(
     does not say where the repo is. Once the worktree is deleted git can't say
     either, so match its recorded remote and name to a project that has both.
     """
-    metas = list(metas)
     resolve = lru_cache(maxsize=None)(shared_project_identity)
+    cwds_by_repo: dict[str, set[str]] = defaultdict(set)
+    repos_by_cwd: dict[str, set[str]] = defaultdict(set)
+    for meta in metas:
+        if meta.repository_url:
+            cwds_by_repo[meta.repository_url].add(meta.cwd)
+            repos_by_cwd[meta.cwd].add(meta.repository_url)
 
     def worktree_name(path: str) -> str | None:
         _, marker, rest = path.partition("/.codex/worktrees/")
         parts = rest.split("/")
         return parts[1] if marker and len(parts) > 1 else None
 
-    repos: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for meta in metas:
-        project = resolve(meta.cwd)[0]
-        if meta.repository_url and worktree_name(project) is None:
-            repos[meta.repository_url, Path(project).name].add(project)
-    folded: dict[str, tuple[str, str | None]] = {}
-    for meta in metas:
-        name = worktree_name(resolve(meta.cwd)[0])
-        if name and meta.repository_url:
-            candidates = repos.get((meta.repository_url, name), set())
+    # Asked per cwd, because resolving one runs git and a lookup needs only a few.
+    @lru_cache(maxsize=None)
+    def identity(cwd: str) -> tuple[str, str | None]:
+        project, worktree = resolve(cwd)
+        if not (name := worktree_name(project)):
+            return project, worktree
+        for repository in sorted(repos_by_cwd[cwd]):
+            candidates = {
+                candidate
+                for other in cwds_by_repo[repository]
+                if worktree_name(candidate := resolve(other)[0]) is None
+                and Path(candidate).name == name
+            }
             if len(candidates) == 1:
-                folded[meta.cwd] = (next(iter(candidates)), name)
-    return lambda cwd: folded.get(cwd) or resolve(cwd)
+                return candidates.pop(), name
+        return project, worktree
+
+    return identity
+
+
+def with_ancestors(metas: Sequence[_RolloutMeta], threads: set[str]) -> list[_RolloutMeta]:
+    """Every rollout of these threads and of the threads their history came from."""
+    by_thread: dict[str, list[_RolloutMeta]] = defaultdict(list)
+    for meta in metas:
+        by_thread[meta.thread_id].append(meta)
+    thread_by_rollout = {meta.rollout_id: meta.thread_id for meta in metas}
+    reached: set[str] = set()
+    pending = list(threads)
+    while pending:
+        thread = pending.pop()
+        if thread in reached:
+            continue
+        reached.add(thread)
+        for meta in by_thread.get(thread, ()):
+            pending.extend(_ancestors(meta, thread_by_rollout))
+    return [meta for meta in metas if meta.thread_id in reached]
+
+
+def _ancestors(meta: _RolloutMeta, thread_by_rollout: Mapping[str, str]) -> list[str]:
+    history_thread = thread_by_rollout.get(meta.history_base_id) if meta.history_base_id else None
+    return [
+        ancestor
+        for ancestor in (history_thread, meta.payload.get("forked_from_id"), meta.parent_thread_id)
+        if isinstance(ancestor, str)
+    ]
 
 
 def excluded_threads(
@@ -112,10 +162,8 @@ def excluded_threads(
     thread_by_rollout = {meta.rollout_id: meta.thread_id for meta in metas}
     descendants: dict[str, set[str]] = defaultdict(set)
     for meta in metas:
-        history_thread = thread_by_rollout.get(meta.history_base_id) if meta.history_base_id else None
-        for ancestor in (history_thread, meta.payload.get("forked_from_id"), meta.parent_thread_id):
-            if isinstance(ancestor, str):
-                descendants[ancestor].add(meta.thread_id)
+        for ancestor in _ancestors(meta, thread_by_rollout):
+            descendants[ancestor].add(meta.thread_id)
     pending = list(excluded)
     while pending:
         children = descendants[pending.pop()] - excluded
@@ -137,20 +185,79 @@ class CodexProvider:
         extra = os.environ.get("CC_EXPLORER_CODEX_HOMES", "") if codex_home is None else ""
         self.extra_homes = [Path(p).expanduser() for p in extra.split(os.pathsep) if p]
 
-    def _rollout_paths(self) -> Iterable[Path]:
+    def _rollout_paths(self) -> Iterable[str]:
         for home in (self.home, *self.extra_homes):
             for root_name in ("sessions", "archived_sessions"):
                 root = home / root_name
                 for directory, _, names in os.walk(root):
-                    yield from (Path(directory) / name for name in rollout_names(names))
+                    yield from (os.path.join(directory, name) for name in rollout_names(names))
 
-    @staticmethod
-    def _read_meta(path: Path) -> _RolloutMeta | None:
+    _scans: SharedScan[tuple[list[_RolloutMeta], list[Path]]] = SharedScan()
+
+    def _all_metas(self) -> list[_RolloutMeta]:
+        """The header of every rollout on disk now, re-reading only changed files."""
+
+        def scan() -> tuple[list[_RolloutMeta], list[Path]]:
+            paths = list(self._rollout_paths())
+            for gone in set(list(_headers)).difference(paths):
+                _headers.pop(gone, None)
+            metas: list[_RolloutMeta] = []
+            unreadable: list[Path] = []
+            for name in paths:
+                # Nearly every file is unchanged, so look before building a Path.
+                held = _headers.get(name)
+                try:
+                    if held is not None and held[0] == _stamp(os.stat(name)):
+                        metas.append(held[1])
+                        continue
+                except OSError:
+                    pass  # it may have been compressed or restored since
+                path = Path(name)
+                meta, unusable = self._header(path)
+                if meta is not None:
+                    metas.append(meta)
+                elif unusable:
+                    unreadable.append(path)
+            return metas, unreadable
+
+        metas, unreadable = self._scans.get((self.home, *self.extra_homes), scan)
+        # Reported here, not in the scan: every caller sharing it is missing them.
+        for path in unreadable:
+            report_unreadable(path)
+        return metas
+
+    @classmethod
+    def _read_meta(cls, path: Path) -> _RolloutMeta | None:
         """The rollout's header, or None for one that says nothing usable.
 
         Without it nobody can tell whose chat the file is, so it is left out of
         every search; unless it is simply new or gone, that is reported.
         """
+        meta, unusable = cls._header(path)
+        if unusable:
+            report_unreadable(path)
+        return meta
+
+    @classmethod
+    def _header(cls, path: Path) -> tuple[_RolloutMeta | None, bool]:
+        """(header, whether the file is unusable), from memory if unchanged."""
+        try:
+            stat = stat_rollout(path)
+        except FileNotFoundError:
+            return None, False  # deleted since it was listed
+        except OSError:
+            return None, True
+        stamp = _stamp(stat)
+        held = _headers.get(str(path))
+        if held is not None and held[0] == stamp:
+            return held[1], False
+        meta, unusable = cls._parse_header(path)
+        if meta is not None:
+            _headers[str(path)] = (stamp, meta)
+        return meta, unusable
+
+    @staticmethod
+    def _parse_header(path: Path) -> tuple[_RolloutMeta | None, bool]:
         line = b""
         try:
             with open_rollout(path) as stream:
@@ -166,7 +273,9 @@ class CodexProvider:
             history = payload.get("history_base")
             history = history if isinstance(history, dict) else {}
             history_base = history.get("thread_id")
-            return _RolloutMeta(
+            for name in _UNREAD_HEADER_FIELDS:
+                payload.pop(name, None)
+            meta = _RolloutMeta(
                 # Rollout id is the filename UUID. SessionMeta.id is the stable
                 # logical thread id and can survive a revert to a new rollout.
                 rollout_id=rollout_id(path),
@@ -178,15 +287,14 @@ class CodexProvider:
                 history_start_ordinal=payload.get("subagent_history_start_ordinal"),
                 payload=payload,
             )
+            return meta, False
         except FileNotFoundError:
-            return None  # deleted since it was listed
+            return None, False  # deleted since it was listed
         except OSError:  # including damage before the header ends
-            report_unreadable(path)
-            return None
+            return None, True
         except (ValueError, LookupError, AttributeError, TypeError):
-            if line.endswith(b"\n"):
-                report_unreadable(path)
-            return None  # otherwise its first line is still being written
+            # Without its newline, the first line is still being written.
+            return None, line.endswith(b"\n")
 
     def discover_sessions(self, projects: Sequence[str] | None = None) -> list[ProviderSession]:
         wanted = (
@@ -194,8 +302,35 @@ class CodexProvider:
             if projects
             else None
         )
-        metas = [meta for path in self._rollout_paths() if (meta := self._read_meta(path))]
+        metas = self._all_metas()
         identity = rollout_identity(metas)
+        return [
+            session for session in self._sessions(metas, identity)
+            if wanted is None or session.project_path in wanted
+        ]
+
+    def find_sessions(self, ids: Sequence[str], selected: Sequence[str] = ()) -> list[ProviderSession]:
+        metas = self._all_metas()
+        threads = {
+            thread for thread in {meta.thread_id for meta in metas}
+            if any(same_id(thread, wanted) for wanted in ids)
+        }
+        if not threads:
+            return []
+        # The thread id is in the header, not always in the filename: a revert
+        # writes a new rollout for the same thread.
+        return [
+            session
+            for session in self._sessions(with_ancestors(metas, threads), rollout_identity(metas))
+            if session.session_id.full in threads
+        ]
+
+    def _sessions(
+        self,
+        metas: list[_RolloutMeta],
+        identity: Callable[[str], tuple[str, str | None]],
+    ) -> list[ProviderSession]:
+        """One session per visible thread. `metas` must include all its ancestors."""
         excluded = excluded_threads(metas, identity)
         metas = [meta for meta in metas if meta.thread_id not in excluded]
         by_id = {meta.rollout_id: meta for meta in metas}
@@ -224,7 +359,7 @@ class CodexProvider:
             if prior is None or mtime > prior[0]:
                 heads[meta.thread_id] = (mtime, meta)
 
-        refs = [
+        return [
             ProviderSession(
                 session_id=PrefixId(meta.thread_id),
                 paths=lineage(meta),
@@ -233,9 +368,7 @@ class CodexProvider:
                 harness=self.harness,
             )
             for _, meta in heads.values()
-            if wanted is None or identity(meta.cwd)[0] in wanted
         ]
-        return refs
 
     def _plan(
         self, paths: Sequence[Path]

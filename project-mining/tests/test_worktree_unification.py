@@ -12,6 +12,7 @@ spinning up a real git repo + worktrees.
 """
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,18 +23,20 @@ from cc_explorer.parser import ConversationRef, load_conversations
 from cc_explorer._claude_paths import _sanitize_path
 
 
-class _FakeDir:
-    """Stand-in for a Path that supports .glob() and .exists() only."""
+@pytest.fixture
+def stored(tmp_path):
+    """Makes a project's transcript directory holding these sessions."""
 
-    def __init__(self, jsonls: list[str]):
-        self._jsonls = [Path(j) for j in jsonls]
+    def make(name: str, *sessions: str) -> Path:
+        directory = tmp_path / "stored" / name
+        directory.mkdir(parents=True)
+        for session in sessions:
+            path = directory / f"{session}.jsonl"
+            path.touch()
+            os.utime(path, (1, 1))
+        return directory
 
-    def exists(self) -> bool:
-        return True
-
-    def glob(self, pattern: str):
-        assert pattern == "*.jsonl"
-        return iter(self._jsonls)
+    return make
 
 
 def _patch(worktree_paths, find_map):
@@ -53,9 +56,9 @@ def _patch(worktree_paths, find_map):
 
 class TestWorktreePooling:
 
-    def test_no_git_falls_back_to_single_dir(self, tmp_path):
+    def test_no_git_falls_back_to_single_dir(self, tmp_path, stored):
         """Empty worktree list → single-dir scan, all sessions get worktree=None."""
-        fake = _FakeDir(["/claude/-proj/aaaa1111.jsonl", "/claude/-proj/bbbb2222.jsonl"])
+        fake = stored("-proj", "aaaa1111", "bbbb2222")
         project = str(tmp_path.resolve())
         patches = _patch(
             worktree_paths=[],
@@ -69,9 +72,9 @@ class TestWorktreePooling:
             assert isinstance(ref, ConversationRef)
             assert ref.worktree is None
 
-    def test_main_worktree_only(self):
+    def test_main_worktree_only(self, stored):
         """Single worktree returned (main only) → sessions are unlabeled."""
-        fake = _FakeDir(["/claude/-proj/aaaa1111.jsonl"])
+        fake = stored("-proj", "aaaa1111")
         patches = _patch(
             worktree_paths=["/home/me/proj"],
             find_map={"/home/me/proj": fake},
@@ -83,11 +86,11 @@ class TestWorktreePooling:
         ref = next(iter(result.values()))
         assert ref.worktree is None
 
-    def test_main_plus_linked_worktrees(self):
+    def test_main_plus_linked_worktrees(self, stored):
         """First worktree (main) → None; others → basename label."""
-        main_dir = _FakeDir(["/claude/-proj/aaaa1111.jsonl"])
-        wt1_dir = _FakeDir(["/claude/-proj--wt-happy/bbbb2222.jsonl"])
-        wt2_dir = _FakeDir(["/claude/-proj--wt-brave/cccc3333.jsonl"])
+        main_dir = stored("-proj", "aaaa1111")
+        wt1_dir = stored("-proj--wt-happy", "bbbb2222")
+        wt2_dir = stored("-proj--wt-brave", "cccc3333")
 
         patches = _patch(
             worktree_paths=[
@@ -110,9 +113,9 @@ class TestWorktreePooling:
         assert by_stem["bbbb2222"].worktree == "happy-lehmann"
         assert by_stem["cccc3333"].worktree == "brave-borg"
 
-    def test_missing_worktree_project_dir_is_skipped(self):
+    def test_missing_worktree_project_dir_is_skipped(self, stored):
         """A worktree whose project dir doesn't exist yet is silently skipped."""
-        main_dir = _FakeDir(["/claude/-proj/aaaa1111.jsonl"])
+        main_dir = stored("-proj", "aaaa1111")
         patches = _patch(
             worktree_paths=[
                 "/home/me/proj",
@@ -129,10 +132,10 @@ class TestWorktreePooling:
         assert len(result) == 1
         assert next(iter(result.values())).worktree is None
 
-    def test_duplicate_session_prefers_main_worktree(self):
-        """If the same session UUID appears in main + linked, main wins."""
-        main_dir = _FakeDir(["/claude/-proj/shared111.jsonl"])
-        wt_dir = _FakeDir(["/claude/-proj--wt-x/shared111.jsonl"])
+    def test_duplicate_session_prefers_main_worktree(self, stored):
+        """Copies of one session are one entry; equally good ones lead with main's."""
+        main_dir = stored("-proj", "shared111")
+        wt_dir = stored("-proj--wt-x", "shared111")
 
         patches = _patch(
             worktree_paths=[
@@ -149,7 +152,8 @@ class TestWorktreePooling:
 
         assert len(result) == 1
         ref = next(iter(result.values()))
-        assert ref.worktree is None  # main (first-wins)
+        assert ref.worktree is None
+        assert [copy.worktree for copy in ref.copies] == ["x"]
 
 
 class TestPrunedWorktreeFolding:

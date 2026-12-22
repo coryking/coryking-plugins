@@ -156,7 +156,7 @@ def test_ssh_command_runs_newest_install_without_writing_to_it(tmp_path):
     )
     uv.chmod(0o755)
 
-    args = ssh_arguments("box", {"CC_EXPLORER_CODEX_HOMES": "~/it's here"})
+    args = ssh_arguments(HostSpec("box", "box"), {"CC_EXPLORER_CODEX_HOMES": "~/it's here"})
     assert args[-2] == "box" and args[-3] == "--"
     done = subprocess.run(
         ["sh", "-c", args[-1]], capture_output=True, text=True,
@@ -165,4 +165,4 @@ def test_ssh_command_runs_newest_install_without_writing_to_it(tmp_path):
     assert "/.claude/plugins/cache/market/project-mining/3.10.0/ cc-explorer" in done.stdout
     assert "hosts= homes=~/it's here" in done.stdout
     venv = tmp_path / ".cache/cc-explorer/remote-venv-3.10.0"
-    assert f"answering=1 reap=0 env={venv} bytecode=1" in done.stdout
+    assert f"answering=box reap=0 env={venv} bytecode=1" in done.stdout

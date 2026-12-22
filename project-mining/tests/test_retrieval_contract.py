@@ -7,18 +7,19 @@ import pytest
 from fastmcp import Client
 
 import cc_explorer.mcp_server as srv
-from cc_explorer.corpus import Corpus, SessionRef
+from cc_explorer.corpus import SessionRef
 from cc_explorer.responses import AgentDetailResponse
 from cc_explorer.search import SessionInfo
 from cc_explorer.subagents import SubagentInfo
 from cc_explorer.utils import PrefixId
+from tests.conftest import serve_refs
 from tests.test_line_search import SID, _claude_line, _claude_session
 
 
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     ref = _claude_session(tmp_path)
-    monkeypatch.setattr(Corpus, "discover", classmethod(lambda cls, projects=None, harnesses=None: Corpus([ref])))
+    serve_refs(monkeypatch, [ref])
     monkeypatch.setattr(srv, "resolve_projects", lambda projects=None: [str(tmp_path)])
     monkeypatch.setattr(srv, "_current_session_id", lambda: None)
     monkeypatch.setattr(srv, "_run_reaper", lambda phase: None)
@@ -94,7 +95,7 @@ def test_tools_apply_one_budget_without_losing_total_hits(tmp_path, monkeypatch,
         record["sessionId"] = sid
         path.write_text(json.dumps(record) + "\n")
         refs.append(SessionRef(session_id=PrefixId(sid), path=path, project_path=str(tmp_path)))
-    monkeypatch.setattr(Corpus, "discover", classmethod(lambda cls, projects=None, harnesses=None: Corpus(refs)))
+    serve_refs(monkeypatch, refs)
     monkeypatch.setattr(srv, "_run_reaper", lambda phase: None)
     args = {"patterns": ["needle", "target"], "truncate": 0, "max_chars": 1000}
     args.update({"session": ids[0]} if tool == "grep_session" else {"sessions": ids})

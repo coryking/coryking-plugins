@@ -23,7 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Sequence, Union
 
 from .models import (
     AGENT_TOOL_NAMES,
@@ -43,7 +43,7 @@ from .models import (
     substantive_human_text,
 )
 from .conversion import read_provenance
-from .parser import load_transcript
+from .parser import best_copy_first, load_transcript
 from .utils import PrefixId, collapse_ws
 
 
@@ -70,6 +70,8 @@ class SubagentInfo:
     workflow_run_id: Optional[str] = None
     # Conversion artifact (made by convert_session), not a real dispatched run.
     is_conversion_artifact: bool = False
+    # Other files of this agent's transcript, when copies of the session have one.
+    other_transcripts: list[Path] = field(default_factory=list)
 
     # Completion stats (from toolUseResult on completed agents)
     # Optional here is meaningful — distinguishes "no data" from "zero usage"
@@ -351,6 +353,15 @@ def collect_agent_files(subagents_dir: Path) -> list[AgentFile]:
     return found
 
 
+def agent_file_copies(session_paths: Iterable[Path]) -> list[list[AgentFile]]:
+    """Each agent any copy of a session holds, as its files with the best first."""
+    held: dict[str, list[AgentFile]] = {}
+    for session_path in session_paths:
+        for file in collect_agent_files(resolve_subagents_dir(session_path)):
+            held.setdefault(file.agent_id, []).append(file)
+    return [best_copy_first(files) for files in held.values()]
+
+
 def _attach_transcript_file(info: SubagentInfo, path: Path) -> None:
     """Point a SubagentInfo at its on-disk transcript (resolved output file)."""
     info.output_file_resolved = str(path)
@@ -361,8 +372,28 @@ def _attach_transcript_file(info: SubagentInfo, path: Path) -> None:
         info.output_file_exists = False
 
 
+def _dispatches(session_paths: Sequence[Path]) -> list[SubagentInfo]:
+    """Every spawn any copy of a session recorded, once, the first copy's first.
+
+    Copies share the spawns from before they parted. One that parted before an
+    agent finished never got its result, so a copy that has the result wins.
+    """
+    by_tool_use: dict[str, SubagentInfo] = {}
+    for path in session_paths:
+        try:
+            spawns = extract_subagents(path)
+        except FileNotFoundError:
+            continue  # this copy is only the session's agents
+        for spawn in spawns:
+            held = by_tool_use.get(spawn.tool_use_id.full)
+            if held is None or (spawn.result_text and not held.result_text):
+                by_tool_use[spawn.tool_use_id.full] = spawn
+    return list(by_tool_use.values())
+
+
 def discover_subagents(
     session_path: Path,
+    *copies: Path,
     entries: Optional[list[TranscriptEntry]] = None,
 ) -> list[SubagentInfo]:
     """Full subagent population for a session: parent dispatches + orphan files.
@@ -383,15 +414,19 @@ def discover_subagents(
     Dispatched/dispatch_only entries preserve parent transcript order; orphans
     follow, ordered by filename.
 
+    `copies` are the session's transcripts in other project directories. Agents
+    are the union of what all of them ran, each listed once: from its best file,
+    with the rest in `other_transcripts`.
+
     Pass `entries` when the parent transcript is already parsed (the orientation
     hot path) to skip re-reading it; otherwise the session file is loaded.
     """
     dispatched = (
         extract_subagents_from_entries(entries)
         if entries is not None
-        else extract_subagents(session_path)
+        else (_dispatches([session_path, *copies]) if copies else extract_subagents(session_path))
     )
-    files = collect_agent_files(resolve_subagents_dir(session_path))
+    files = agent_file_copies([session_path, *copies])
 
     by_tool_use: dict[str, SubagentInfo] = {}
     by_agent_id: dict[str, SubagentInfo] = {}
@@ -401,15 +436,15 @@ def discover_subagents(
         if sa.agent_id:
             by_agent_id[sa.agent_id.full] = sa
 
-    matched: set[int] = set()
+    matched = {id(by_agent_id[af.agent_id]) for af, *_ in files if af.agent_id in by_agent_id}
     orphans: list[SubagentInfo] = []
 
-    for af in files:
-        target: Optional[SubagentInfo] = None
-        if af.tool_use_id and af.tool_use_id in by_tool_use:
-            target = by_tool_use[af.tool_use_id]
-        elif af.agent_id in by_agent_id:
-            target = by_agent_id[af.agent_id]
+    for af, *others in files:
+        target = by_agent_id.get(af.agent_id)
+        if target is None and af.tool_use_id:
+            target = by_tool_use.get(af.tool_use_id)
+            if target is not None and id(target) in matched:
+                target = None  # a second agent for one dispatch is an agent of its own
 
         if target is not None:
             if not target.agent_id:
@@ -417,6 +452,7 @@ def discover_subagents(
             target.workflow_run_id = af.workflow_run_id
             target.source = "dispatched"
             target.is_conversion_artifact = af.is_conversion_artifact
+            target.other_transcripts = [other.path for other in others]
             _attach_transcript_file(target, af.path)
             matched.add(id(target))
         else:
@@ -428,6 +464,7 @@ def discover_subagents(
                 workflow_run_id=af.workflow_run_id,
                 source="orphan",
                 is_conversion_artifact=af.is_conversion_artifact,
+                other_transcripts=[other.path for other in others],
             )
             _attach_transcript_file(info, af.path)
             orphans.append(info)

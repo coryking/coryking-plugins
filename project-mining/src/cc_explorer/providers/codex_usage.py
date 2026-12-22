@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import lru_cache
 from pathlib import Path
 
 
@@ -10,23 +9,10 @@ from .._codex_resume import NOISE_PREFIXES
 from ..usage_models import Observation, Signal, SessionUsage, UsageDiscovery
 from ..usage_sources import CODEX_SEMANTICS, as_dict, native_tokens, snapshot, timestamp, walk_sources
 from ..models import classify_failure
-from ..rollouts import rollout_id, stat_rollout
+from ..rollouts import rollout_id
 from ..utils import PrefixId
 from .base import Harness, ProviderSession
-from .codex import CodexProvider, _RolloutMeta, excluded_threads, rollout_identity
-
-
-@lru_cache(maxsize=8192)
-def _cached_meta(path: Path, size: int, mtime: int) -> _RolloutMeta | None:
-    return CodexProvider._read_meta(path)
-
-
-def _meta(path: Path) -> _RolloutMeta | None:
-    try:
-        stat = stat_rollout(path)
-        return _cached_meta(path, stat.st_size, stat.st_mtime_ns)
-    except OSError:
-        return None
+from .codex import CodexProvider, excluded_threads, rollout_identity
 
 
 def discover(home: Path) -> UsageDiscovery:
@@ -42,7 +28,7 @@ def discover(home: Path) -> UsageDiscovery:
         inventories.append((root, paths, coverage))
     metas = {
         path: roll for _, paths, _ in inventories
-        for path in paths if (roll := _meta(path)) is not None
+        for path in paths if (roll := CodexProvider._read_meta(path)) is not None
     }
     identity = rollout_identity(metas.values())
     excluded = excluded_threads(list(metas.values()), identity)

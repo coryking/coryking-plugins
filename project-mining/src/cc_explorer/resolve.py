@@ -20,7 +20,7 @@ from fastmcp.exceptions import ToolError
 
 from .corpus import MIN_ID_LEN, SessionRef
 from .search import SessionInfo
-from .subagents import collect_agent_files, resolve_subagents_dir
+from .subagents import agent_file_copies
 from .utils import PrefixId
 
 
@@ -91,7 +91,7 @@ def resolve_artifacts(
     """Resolve ids to (raw_id, kind, full_id, path) tuples, raising on any problem.
 
     Works over SessionRefs (caller narrows the corpus first — typically via
-    `Corpus.narrow_to_artifact_ids`). For each id:
+    `Corpus.find(..., agents=True)`). For each id:
       - Rejects ids shorter than MIN_ID_LEN with a clear error.
       - Finds ALL matching sessions and agent files for the id.
       - Raises ToolError on ambiguity (listing candidates + their projects).
@@ -101,7 +101,7 @@ def resolve_artifacts(
     # Build agent index once: (agent_id, project_path, transcript path)
     agent_index: list[tuple[str, str, Path]] = []
     for r in refs:
-        for af in collect_agent_files(resolve_subagents_dir(r.path)):
+        for af, *_ in agent_file_copies(r.held_at):
             if af.agent_id:
                 agent_index.append((af.agent_id, r.project_path or "?", af.path))
 

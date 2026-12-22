@@ -41,6 +41,7 @@ def _entry(text, uuid="11111111-aaaa-bbbb-cccc-dddddddddddd", session=SID_A, blo
         "uuid": uuid,
         "timestamp": "2026-06-15T10:30:00Z",
         "sessionId": session,
+        "cwd": "/work/example",
         "message": {"role": "user", "content": content},
     }
 
@@ -375,50 +376,47 @@ def test_prefilter_equivalent_to_full_scan_for_safe_patterns(tmp_path):
 
 
 # =============================================================================
-# narrow_to_artifact_ids
+# Corpus.find by subagent id
 # =============================================================================
 
 
-def test_narrow_finds_session_by_id(tmp_path):
-    enc = tmp_path / "enc"
-    ref_a = _write_session(enc, SID_A, [_entry("x")])
-    ref_b = _write_session(enc, SID_B, [_entry("y", session=SID_B)])
-    corpus = Corpus([ref_a, ref_b])
-
-    narrowed = corpus.narrow_to_artifact_ids([SID_A[:8]])
-    assert narrowed.refs == [ref_a]
+@pytest.fixture
+def stored(tmp_path, monkeypatch):
+    """A `~/.claude/projects` directory that Corpus.find reads for real."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    return tmp_path / "projects" / "-work-example"
 
 
-def test_narrow_finds_holding_session_for_agent_id(tmp_path):
-    enc = tmp_path / "enc"
-    ref_a = _write_session(enc, SID_A, [_entry("x")])
+def _found(*ids: str) -> list[str]:
+    return [ref.session_id.full for ref in Corpus.find(ids, agents=True).refs]
+
+
+def test_find_takes_a_session_id_and_an_agent_id(stored):
+    ref_a = _write_session(stored, SID_A, [_entry("x")])
     _write_agent(ref_a, AGENT_ID, [_entry("agent body")])
-    ref_b = _write_session(enc, SID_B, [_entry("y", session=SID_B)])
-    corpus = Corpus([ref_a, ref_b])
+    _write_session(stored, SID_B, [_entry("y", session=SID_B)])
 
-    narrowed = corpus.narrow_to_artifact_ids([AGENT_ID[:8]])
-    assert narrowed.refs == [ref_a]
+    assert _found(SID_B[:8]) == [SID_B]
+    assert _found(AGENT_ID[:8]) == [SID_A]
+    assert Corpus.find([AGENT_ID[:8]]).refs == []
 
 
-def test_narrow_finds_workflow_nested_agent_file(tmp_path):
-    enc = tmp_path / "enc"
-    ref = _write_session(enc, SID_A, [_entry("x")])
+def test_find_reaches_a_workflow_nested_agent(stored):
+    ref = _write_session(stored, SID_A, [_entry("x")])
     wf = ref.path.with_suffix("") / "subagents" / "workflows" / "wf_run1"
     wf.mkdir(parents=True)
     (wf / f"agent-{AGENT_ID}.jsonl").write_text(json.dumps(_entry("wf body")) + "\n")
-    corpus = Corpus([ref])
 
-    assert corpus.narrow_to_artifact_ids([AGENT_ID[:10]]).refs == [ref]
+    assert _found(AGENT_ID[:10]) == [SID_A]
 
 
-def test_narrow_skips_too_short_ids(tmp_path):
-    enc = tmp_path / "enc"
-    ref = _write_session(enc, SID_A, [_entry("x")])
+def test_find_skips_too_short_agent_ids(stored):
+    ref = _write_session(stored, SID_A, [_entry("x")])
     _write_agent(ref, AGENT_ID, [_entry("agent body")])
-    corpus = Corpus([ref])
 
-    # <6 chars: not globbed (the resolver raises its own too-short error).
-    assert corpus.narrow_to_artifact_ids([AGENT_ID[:4]]).refs == []
+    # <6 chars: not matched (the resolver raises its own too-short error).
+    assert _found(AGENT_ID[:4]) == []
 
 
 # =============================================================================

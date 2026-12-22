@@ -13,10 +13,10 @@ import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence, Union, cast
+from typing import Any, Iterable, Iterator, Optional, Protocol, Sequence, TypeVar, Union, cast
 
 import orjson
 from cachetools import LRUCache
@@ -548,6 +548,32 @@ def first_timestamp(path: Path) -> Optional[datetime]:
     return None
 
 
+def is_message(entry: Optional[TranscriptEntry]) -> bool:
+    """Whether someone said or did something in this entry; a chat with none is empty."""
+    return isinstance(entry, (HumanEntry, AssistantTranscriptEntry)) and bool(
+        entry.display(truncate=0)
+    )
+
+
+def _has_messages(path: Path) -> bool:
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                if is_message(parse_line(line)):
+                    return True
+            except (UnsupportedTranscriptType, MalformedLine):
+                continue
+    return False
+
+
+class _HasPath(Protocol):
+    @property
+    def path(self) -> Path: ...
+
+
+_Located = TypeVar("_Located", bound=_HasPath)
+
+
 @dataclass(frozen=True)
 class ConversationRef:
     """A located JSONL conversation, plus which worktree it came from.
@@ -562,6 +588,54 @@ class ConversationRef:
 
     path: Path
     worktree: Optional[str]
+    # The same session in this project's other directories, best copy first.
+    copies: tuple["ConversationRef", ...] = ()
+
+
+def best_copy_first(copies: Iterable[_Located]) -> list[_Located]:
+    """Order one session's copies: the newest that has a conversation in it leads.
+
+    One id can be in several project directories. The desktop app imports a
+    transcript into a worktree's directory and carries on from it, and leaves
+    stubs without a conversation behind; a directory can also hold only the
+    session's agents, and then its `path` does not exist. No copy can be assumed
+    to contain the others.
+    """
+    first_of: dict[Path, _Located] = {}
+    for copy in copies:
+        first_of.setdefault(copy.path, copy)
+    copies = list(first_of.values())
+    if len(copies) < 2:
+        return copies
+
+    def rank(copy: _Located) -> tuple[bool, float]:
+        try:
+            return _has_messages(copy.path), copy.path.stat().st_mtime
+        except OSError:
+            return False, 0.0
+
+    return sorted(copies, key=rank, reverse=True)
+
+
+def directory_names(directory: Path) -> tuple[set[str], set[str]]:
+    """(ids with a transcript in a project directory, names of its folders)."""
+    transcripts: set[str] = set()
+    folders: set[str] = set()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith(".jsonl"):
+                    transcripts.add(entry.name.removesuffix(".jsonl"))
+                elif entry.is_dir():
+                    folders.add(entry.name)
+    except OSError:
+        pass  # deleted since it was listed
+    return transcripts, folders
+
+
+def with_agents(directory: Path, sessions: Iterable[str]) -> set[str]:
+    """Which of these sessions have a folder of agents in a project directory."""
+    return {name for name in sessions if (directory / name / "subagents").is_dir()}
 
 
 def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
@@ -611,7 +685,17 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
             for jsonl in claude_dir.glob("*.jsonl")
         }
 
-    result: dict[PrefixId, ConversationRef] = {}
+    held: dict[str, list[ConversationRef]] = {}
+    with_transcript: set[str] = set()
+
+    def hold(directory: Path, worktree: Optional[str]) -> None:
+        transcripts, folders = directory_names(directory)
+        with_transcript.update(transcripts)
+        for session_id in transcripts | with_agents(directory, folders - transcripts):
+            held.setdefault(session_id, []).append(
+                ConversationRef(directory / f"{session_id}.jsonl", worktree)
+            )
+
     seen_dirs: set[Path] = set()
     for i, wt_path in enumerate(worktree_paths):
         if is_hidden_path(wt_path):
@@ -621,14 +705,7 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
             continue
         seen_dirs.add(claude_dir)
         label: Optional[str] = None if i == 0 else Path(wt_path).name
-        for jsonl in claude_dir.glob("*.jsonl"):
-            session_id = PrefixId(jsonl.stem)
-            # First-wins on dupes. A session UUID should only exist in one
-            # worktree's project dir, but if the same file somehow appears
-            # in multiple (shared cache, weird symlink), keep the earlier
-            # one — main worktree (i=0) takes priority by construction.
-            if session_id not in result:
-                result[session_id] = ConversationRef(path=jsonl, worktree=label)
+        hold(claude_dir, label)
 
     # Fold in orphaned dispatch-worktree dirs: a pruned/deleted worktree leaves
     # its transcripts under ~/.claude/projects/ with no live `git worktree list`
@@ -638,11 +715,31 @@ def load_conversations(project_path: str) -> dict[PrefixId, ConversationRef]:
     for enc_dir, wt_cwd, wt_name in _orphan_worktree_dirs(canonical, seen_dirs):
         if is_hidden_path(wt_cwd):
             continue
-        for jsonl in enc_dir.glob("*.jsonl"):
-            session_id = PrefixId(jsonl.stem)
-            if session_id not in result:
-                result[session_id] = ConversationRef(path=jsonl, worktree=wt_name)
+        hold(enc_dir, wt_name)
+
+    result: dict[PrefixId, ConversationRef] = {}
+    for session_id in with_transcript:
+        best, *others = best_copy_first(held[session_id])
+        result[PrefixId(session_id)] = replace(best, copies=tuple(others))
     return result
+
+
+def transcripts_naming_cwd(directory: Path) -> list[Path]:
+    """The files to read a project directory's real path from: its sessions', or
+    its agents' when the sessions' own transcripts are elsewhere."""
+    return sorted(directory.glob("*.jsonl")) or sorted(
+        directory.glob("*/subagents/agent-*.jsonl")
+    )
+
+
+def dispatch_worktree_name(directory_name: str, repo_root: str) -> Optional[str]:
+    """The dispatch worktree of `repo_root` a project directory is named for, as
+    far as the encoded name can spell it. None when it is not named for one."""
+    from cc_explorer._claude_paths import _sanitize_path
+
+    # What both /.claude/worktrees/ and /.claude-worktrees/ encode to.
+    prefix = _sanitize_path(repo_root) + "--claude-worktrees-"
+    return directory_name.removeprefix(prefix) if directory_name.startswith(prefix) else None
 
 
 def _orphan_worktree_dirs(
@@ -685,16 +782,17 @@ def _orphan_worktree_dirs(
 
     out: list[tuple[Path, str, str]] = []
     for d in candidates:
-        jsonls = sorted(d.glob("*.jsonl"))
-        if not jsonls:
-            continue
-        cwd = _cwd_from_transcripts(jsonls)
+        cwd = _cwd_from_transcripts(transcripts_naming_cwd(d))
         if not cwd:
             continue
         wt_root = _repo_root_from_worktree_path(cwd)
-        if wt_root is None or _canonicalize_path(wt_root) != repo_root:
-            continue
-        out.append((d, cwd, Path(cwd).name))
+        if wt_root is not None and _canonicalize_path(wt_root) == repo_root:
+            out.append((d, cwd, Path(cwd).name))
+        elif _canonicalize_path(cwd) == repo_root and (
+            name := dispatch_worktree_name(d.name, repo_root)
+        ):
+            # Its transcripts were imported from the main worktree and say so.
+            out.append((d, cwd, name))
     return out
 
 
