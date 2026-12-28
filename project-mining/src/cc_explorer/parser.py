@@ -22,7 +22,7 @@ import orjson
 from cachetools import LRUCache
 from pydantic import BaseModel
 
-from . import logs
+from . import logs, work
 from .rollouts import RolloutDamaged, open_rollout, stat_rollout, stored_at
 from .utils import PrefixId
 from .models import (
@@ -439,6 +439,7 @@ def _load_transcript(path: Path) -> CachedTranscript:
     nbytes = 0
     with open_rollout(resolved) as f:
         while True:
+            work.check()
             try:
                 line = f.readline()
             except RolloutDamaged:
@@ -519,6 +520,7 @@ def load_entries_at(path: Path, offsets: Sequence[int]) -> list[TranscriptEntry]
     unsupported = 0
     with open(path, "rb") as f:
         for offset in sorted(set(offsets)):
+            work.check()
             f.seek(offset)
             try:
                 entry = parse_line(f.readline())

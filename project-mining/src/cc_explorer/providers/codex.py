@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import orjson
 
+from .. import work
 from .._codex_resume import NOISE_PREFIXES
 from .._project_visibility import is_hidden_path
 from ..models import (
@@ -420,6 +421,7 @@ class CodexProvider:
         offset = 0
         with open_rollout(path) as stream:
             while byte_limit is None or offset < byte_limit:
+                work.check()
                 try:
                     line = stream.readline()
                 except RolloutDamaged:
@@ -497,6 +499,7 @@ class CodexProvider:
             gate = self._first_turn_context(path, limit, start)
             with open_rollout(path) as stream:
                 for offset in wanted:
+                    work.check()
                     try:
                         stream.seek(offset)
                         line = stream.readline()

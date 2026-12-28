@@ -29,6 +29,7 @@ import shlex
 import socket
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -46,6 +47,8 @@ LOCAL = "local"
 # returns: raise it when the records in `records.py` change shape, and machines on
 # different versions report each other as not searched instead of merging wrongly.
 ANSWER_TOOL = "answer_1"
+STOP_TOOL = "stop_answer"
+CALL_ID = "cc_explorer_call"  # request metadata: the id STOP_TOOL takes
 ANSWERING = "CC_EXPLORER_ANSWERING"  # set for a server started by another machine, to the name that one uses for this
 
 CONNECT_TIMEOUT = 45.0  # a first start may have to build the remote environment
@@ -140,6 +143,7 @@ class _Connection:
         self._stderr = tempfile.TemporaryFile()
         self._started_at = 0  # where stderr stops being startup output
         self._client = connect(self._stderr)
+        self._stopping: set[asyncio.Task[None]] = set()
         self._sent: set[str] = set()  # argument text its stderr might quote
 
     @property
@@ -152,9 +156,28 @@ class _Connection:
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
         self._sent.update(_strings(arguments))
-        return await asyncio.wait_for(
-            self._client.call_tool(tool, arguments, raise_on_error=False), CALL_TIMEOUT
-        )
+        call_id = uuid.uuid4().hex
+        try:
+            return await asyncio.wait_for(
+                self._client.call_tool(
+                    tool, arguments, raise_on_error=False, meta={CALL_ID: call_id}
+                ),
+                CALL_TIMEOUT,
+            )
+        except (asyncio.CancelledError, TimeoutError):
+            # The client only stops listening, and the other machine would work on.
+            stopping = asyncio.create_task(self._stop(call_id), context=contextvars.Context())
+            self._stopping.add(stopping)
+            stopping.add_done_callback(self._stopping.discard)
+            raise
+
+    async def _stop(self, call_id: str) -> None:
+        try:
+            await asyncio.wait_for(
+                self._client.call_tool(STOP_TOOL, {"call_id": call_id}, raise_on_error=False), 10
+            )
+        except Exception:
+            pass  # the connection is gone, which ends the work there too
 
     def stderr(self) -> tuple[str, int | None]:
         """What the process has said since it started, and ssh's exit status."""
@@ -171,6 +194,8 @@ class _Connection:
         return logs.without(text, self._sent), code
 
     async def close(self) -> None:
+        if self._stopping:
+            await asyncio.wait(self._stopping, timeout=2)
         try:
             await asyncio.wait_for(self._client.close(), 10)
         except Exception:

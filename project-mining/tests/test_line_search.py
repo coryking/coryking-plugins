@@ -212,6 +212,6 @@ def test_triage_lines_matches_triage_multi(tmp_path, role):
     assert any(rs for _, rs in got)
 
 
-def test_rg_unsafe_pattern_falls_back(tmp_path):
+def test_pattern_without_required_text_falls_back(tmp_path):
     ref = _claude_session(tmp_path)
-    assert Corpus([ref]).matching_lines(["^needle"]) is None
+    assert Corpus([ref]).matching_lines(["^.$"]) is None

@@ -141,6 +141,7 @@ class CallStats:
     """What one tool call did, filled in by the layers that do it."""
 
     chats: int | None = None
+    queued: float | None = None  # seconds spent waiting for other searches here
     hosts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def host(self, name: str, **measured: Any) -> None:
@@ -175,7 +176,12 @@ def timed_call(tool: str) -> Iterator[dict[str, Any]]:
         raise
     finally:
         _call.reset(token)
-        measured = {"chats": stats.chats, "hosts": stats.hosts or None, **fields}
+        measured = {
+            "chats": stats.chats,
+            "queued_seconds": stats.queued,
+            "hosts": stats.hosts or None,
+            **fields,
+        }
         info(
             "tool call",
             tool=tool,

@@ -8,10 +8,12 @@ return type annotations.
 """
 
 import asyncio
+import io
 import json
 import os
 import re
 import socket
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -27,7 +29,7 @@ from mcp.types import CallToolRequestParams
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
-from . import coverage, logs
+from . import coverage, logs, work
 from ._claude_paths import _get_projects_dir
 from .activity import build_activity_timeline
 from .usage import get_report as build_usage_report, get_observations as build_usage_observations
@@ -365,6 +367,17 @@ class ParameterRepairMiddleware(Middleware):
         return getattr(tool, "parameters", None)
 
 
+class StopMiddleware(Middleware):
+    """Ends a call's work when the call is cancelled. Outermost, to cover all of it."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        return await work.stoppable(lambda: call_next(context))
+
+
 class CallLogMiddleware(Middleware):
     """Log one timing line per tool call, and where an unexpected failure came from."""
 
@@ -436,6 +449,7 @@ def _note_transcripts(diagnostics: ParserDiagnostics, only_read: bool = False) -
         )
 
 
+mcp.add_middleware(StopMiddleware())
 mcp.add_middleware(CallLogMiddleware())
 mcp.add_middleware(MissingHistoryMiddleware())
 mcp.add_middleware(ParameterRepairMiddleware())
@@ -1015,7 +1029,7 @@ def search_projects(
             errors_only=errors_only,
         )
     else:
-        # File-level fallback (rg-unsafe pattern, no rg, or scan failure):
+        # File-level fallback (no text to scan for, no rg, or scan failure):
         # promote candidate sessions and parse them whole.
         candidates = corpus.candidate_refs(patterns)
         if not candidates:
@@ -2293,4 +2307,7 @@ if os.environ.get(ANSWERING):
 
 def main():
     logs.configure()
+    # Searching history is never more urgent than what the machine is in use for.
+    os.nice(10)
+    sys.stdin = io.TextIOWrapper(work.HangUpNotice(sys.stdin.buffer.raw, work.stop_all))
     mcp.run()

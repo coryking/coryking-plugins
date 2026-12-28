@@ -22,20 +22,30 @@ import functools
 import inspect
 import json
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any, get_type_hints
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_context
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ListToolsRequest
 from pydantic import BaseModel, ValidationError, validate_call
 
-from . import coverage, logs
+from . import coverage, logs, work
 from .records import Found, found_nowhere, plain
-from .remote import ANSWER_TOOL, FAN_OUT_TIMEOUT, LOCAL, HostUnavailable, RemoteHost, _hostname
+from .remote import (
+    ANSWER_TOOL,
+    CALL_ID,
+    FAN_OUT_TIMEOUT,
+    LOCAL,
+    STOP_TOOL,
+    HostUnavailable,
+    RemoteHost,
+    _hostname,
+)
 from .resolve import NotHere
 
 # How long a lookup stays on this machine before the others are asked as well.
@@ -76,7 +86,8 @@ class Everywhere:
         self.harnesses = harnesses  # the ones another machine can add chats from
         self._timeout = timeout
         self._settle = settle  # makes a project selector mean the same everywhere
-        self._gather: dict[str, Callable[..., BaseModel]] = {}
+        self._gather: dict[str, Callable[[Arguments], Awaitable[BaseModel]]] = {}
+        self._answering: dict[str, work.Call] = {}  # by the id the asking machine gave
 
     async def close(self) -> None:
         await asyncio.gather(*(host.close() for host in self.hosts.values()))
@@ -190,7 +201,14 @@ class Everywhere:
             records_type = signature.return_annotation
             response_type = get_type_hints(combine)["return"]
             name = gather.__name__
-            self._gather[name] = validate_call(gather)
+            checked = validate_call(gather)
+
+            async def records_here(arguments: Arguments) -> Any:
+                # Given ids, a tool reads those chats. Otherwise it goes through them all.
+                async with contextlib.nullcontext() if still_wanted else work.big_search():
+                    return await asyncio.to_thread(checked, **arguments)
+
+            self._gather[name] = records_here
 
             async def others(wanted: Arguments) -> tuple[list[Found[Any]], dict[str, str]]:
                 answers, problems = await self.ask(name, plain(wanted))
@@ -210,10 +228,10 @@ class Everywhere:
                 asked = arguments.get("harnesses")
                 harnesses = self.other_harnesses(asked)
                 if harnesses == []:  # the others hold nothing this search asked for
-                    return [Found(await asyncio.to_thread(gather, **arguments))]
+                    return [Found(await records_here(arguments))]
                 asking = asyncio.create_task(others({**arguments, "harnesses": harnesses}))
                 try:
-                    here = Found(await asyncio.to_thread(gather, **arguments))
+                    here = Found(await records_here(arguments))
                     found, problems = await asking
                 finally:
                     asking.cancel()  # no effect once finished
@@ -228,7 +246,7 @@ class Everywhere:
 
             async def fetch(arguments: Arguments) -> list[Found[Any]]:
                 assert still_wanted
-                found = [Found(await asyncio.to_thread(gather, **arguments))]
+                found = [Found(await records_here(arguments))]
                 if wanted := still_wanted(found[0].records, arguments):
                     elsewhere, problems = await others(wanted)
                     found += elsewhere
@@ -246,7 +264,7 @@ class Everywhere:
                     answer = await self.ask_one(host, name, plain(arguments))
                     found = [Found(records_type.model_validate(answer["records"]), host)]
                 elif host == LOCAL or not self.hosts:
-                    found = [Found(await asyncio.to_thread(gather, **arguments))]
+                    found = [Found(await records_here(arguments))]
                 else:
                     found = await (fetch if still_wanted else search)(arguments)
                 if still_wanted and not still_missing(found):
@@ -340,8 +358,18 @@ class Everywhere:
 
         async def answer(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
             """Answer a tool call for cc-explorer on another machine."""
+            request = get_context().request_context
+            call_id = getattr(request and request.meta, CALL_ID, None)
+            if call_id and (call := work.current()):
+                self._answering[call_id] = call
+            try:
+                return await respond(tool, arguments)
+            finally:
+                self._answering.pop(call_id, None)
+
+        async def respond(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
             if gather := self._gather.get(tool):
-                records = await asyncio.to_thread(gather, **arguments)
+                records = await gather(arguments)
                 return {"records": records.model_dump(mode="json")}
             if not _is_read_only(await self._mcp.get_tool(tool)):
                 raise ToolError(f"{tool} only runs on the machine it is called on")
@@ -351,7 +379,13 @@ class Everywhere:
                 return {"not_here": str(exc)}
             return {"result": result.structured_content or {}}
 
+        async def stop(call_id: str) -> None:
+            """Stop answering a call that the other machine gave up on."""
+            if call := self._answering.get(call_id):
+                call.stop()
+
         self._mcp.tool(answer, name=ANSWER_TOOL, annotations=_READ_ONLY)
+        self._mcp.tool(stop, name=STOP_TOOL, annotations=_READ_ONLY)
 
 
 class HostMiddleware(Middleware):
@@ -413,7 +447,7 @@ class HostMiddleware(Middleware):
     ) -> ToolResult:
         name = context.message.name
         arguments = context.message.arguments or {}
-        if name == ANSWER_TOOL:
+        if name in (ANSWER_TOOL, STOP_TOOL):
             return await call_next(context)
         host = self._resolve(arguments.pop("host", None))
         if host not in (None, LOCAL):
@@ -439,7 +473,10 @@ class HostMiddleware(Middleware):
 
         token = _requested.set(host)
         try:
-            result = await call_next(context)
+            # Without named chats, these read a whole machine's history, as a search does.
+            everything = what and not arguments.get("sessions")
+            async with work.big_search() if everything else contextlib.nullcontext():
+                result = await call_next(context)
         except ToolError:
             note_one_machine()  # "nothing was found" can be an error
             raise

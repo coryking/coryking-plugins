@@ -3,8 +3,8 @@
 The load-bearing invariant: `Corpus.candidate_refs` returns a SUPERSET of the
 sessions the typed matcher would find hits in — the prefilter may over-select
 (raw bytes contain system XML the matcher strips) but must NEVER drop a true
-hit. Patterns that could false-negative against JSON string escaping are gated
-by `rg_safe` to the scan-all path; this file pins both the gate and the
+hit. Patterns that could false-negative against JSON string escaping are
+replaced by text they require (`raw_patterns`); this file pins that and the
 end-to-end superset property, including the stripped-XML/newline boundary case.
 """
 
@@ -23,8 +23,10 @@ from cc_explorer.corpus import (
     RgScanner,
     ScannerError,
     SessionRef,
+    raw_patterns,
     rg_safe,
 )
+from cc_explorer.models import AssistantTranscriptEntry
 from cc_explorer.search import SessionInfo, promote_refs, triage
 from cc_explorer.utils import PrefixId
 
@@ -253,8 +255,8 @@ def test_unsafe_pattern_forces_scan_all(tmp_path):
     ref_b = _write_session(enc, SID_B, [_entry("beta", session=SID_B)])
     corpus = Corpus([ref_a, ref_b])
 
-    # \s+ is an escaping hazard → every ref is a candidate.
-    assert corpus.candidate_refs([r"alpha\s+beta"]) == [ref_a, ref_b]
+    # Nothing in this pattern can be looked for in the raw bytes.
+    assert corpus.candidate_refs([r"^\s+$"]) == [ref_a, ref_b]
 
 
 def test_scanner_failure_forces_scan_all(tmp_path, monkeypatch, logged):
@@ -294,8 +296,8 @@ def test_superset_at_stripped_xml_newline_boundary(tmp_path):
     """The case the rg_safe gate exists for: extracted text joins content
     blocks with a REAL newline, so `alpha\\s+beta` matches in the typed
     matcher — but raw JSONL has the blocks as separate JSON strings where \\s
-    can never match. The pattern must route to scan-all so the prefilter
-    cannot drop the true hit."""
+    can never match. The scan must not use the pattern as written, or it
+    would drop the true hit."""
     enc = tmp_path / "enc"
     ref = _write_session(
         enc,
@@ -319,7 +321,7 @@ def test_superset_at_stripped_xml_newline_boundary(tmp_path):
     results = triage([info], pattern)
     assert results and results[0].count == 1
 
-    # ...and the prefilter keeps the session as a candidate (scan-all route).
+    # ...and the prefilter keeps the session as a candidate.
     assert not rg_safe(pattern)
     assert corpus.candidate_refs([pattern]) == [ref]
 
@@ -327,8 +329,8 @@ def test_superset_at_stripped_xml_newline_boundary(tmp_path):
 def test_superset_at_bare_dot_escape_boundary(tmp_path):
     """A second case the rg_safe gate exists for: a bare `.` matches exactly
     one char, so `a.b` matches extracted `a"b` but NOT raw JSONL bytes, where
-    the quote is escaped to the two-char `a\\"b`. The pattern must route to
-    scan-all so the prefilter cannot drop the true hit."""
+    the quote is escaped to the two-char `a\\"b`. The scan must not use the
+    pattern as written, or it would drop the true hit."""
     enc = tmp_path / "enc"
     ref = _write_session(enc, SID_A, [_entry('a"b in the middle')])
     corpus = Corpus([ref])
@@ -483,3 +485,52 @@ def test_written_since_keeps_a_session_whose_subagent_is_still_writing(tmp_path)
     assert Corpus([ref]).written_since(cutoff).refs == []
     os.utime(agent, (new, new))
     assert Corpus([ref]).written_since(cutoff).refs == [ref]
+
+
+# =============================================================================
+# raw_patterns — text an unsafe pattern requires
+# =============================================================================
+
+
+@pytest.mark.parametrize("pattern, raw", [
+    ("plain.*text", ["plain.*text"]),  # safe patterns are used as written
+    (r"foo\s+barbaz", ["barbaz"]),
+    ("federated.search", ["federated"]),
+    (r"^import os$", [r"import\ os"]),
+    (r"(alpha|beta)\s", ["alpha", "beta"]),
+    (r"(?:retry\s)+", ["retry"]),
+    (r'say "hello"', ["hello"]),
+    (r"a\\bcd", ["bcd"]),
+])
+def test_unsafe_patterns_are_scanned_for_text_they_require(pattern, raw):
+    assert raw_patterns([pattern]) == raw
+
+
+@pytest.mark.parametrize("pattern", [
+    r"^\s+$",
+    r"(alpha|.)\s",  # one alternative requires nothing
+    r"(?:alpha)?\s",
+    r"\s(?!alpha)",
+    "[^a]",
+    "(unclosed\\s",
+])
+def test_patterns_that_require_no_text_have_no_raw_form(pattern):
+    assert raw_patterns([pattern]) is None
+    assert raw_patterns(["alpha", pattern]) is None
+
+
+def test_required_text_finds_fields_in_any_order(tmp_path):
+    """Extracted tool input follows the tool's own field order, not the file's."""
+    entry = {
+        "type": "assistant", "uuid": "22222222-aaaa-bbbb-cccc-dddddddddddd",
+        "timestamp": "2026-06-15T10:30:00Z", "sessionId": SID_A, "cwd": "/work/example",
+        "message": {"id": "m1", "type": "message", "model": "synthetic", "role": "assistant", "content": [{
+            "type": "tool_use", "id": "t1", "name": "Bash",
+            "input": {"description": "omega", "command": "alpha"},
+        }]},
+    }
+    ref = _write_session(tmp_path / "enc", SID_A, [_entry("hi"), entry])
+    pattern = r"alpha\s+omega"
+    [found] = triage(promote_refs([ref]), pattern, base_types=(AssistantTranscriptEntry,))
+    assert found.count == 1
+    assert Corpus([ref]).candidate_refs([pattern]) == [ref]

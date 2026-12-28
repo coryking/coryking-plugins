@@ -8,6 +8,7 @@ from typing import Any
 
 import orjson
 
+from . import work
 from .rollouts import RolloutDamaged, measure, open_rollout, rollout_names
 from .usage_models import Locator, Observation, RootCoverage, SourceCoverage, Tokens
 
@@ -78,6 +79,7 @@ def snapshot(path: Path, root: Path, observed: SourceCoverage | None = None) -> 
                 cov.reasons.append("source_changed_between_snapshot_reads")
             number = 0
             while stream.tell() < cov.observed_size:
+                work.check()
                 start = stream.tell()
                 try:
                     line = stream.readline(cov.observed_size - start)
@@ -123,9 +125,8 @@ _DEFAULT_READ_BUDGET_MB = 6144
 def read_budget_bytes() -> int:
     """Transcript bytes one usage call may read (CC_EXPLORER_USAGE_READ_MB, default 6 GB).
 
-    What a report keeps grows with what it reads, and an MCP worker thread
-    cannot be cancelled: a call its client gave up on keeps reading. The budget
-    stops such a call before it takes the machine's memory.
+    What a report keeps grows with what it reads. The budget stops a call before
+    it takes the machine's memory.
     """
     raw = os.environ.get("CC_EXPLORER_USAGE_READ_MB")
     try:

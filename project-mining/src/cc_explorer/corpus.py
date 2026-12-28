@@ -15,8 +15,9 @@ matcher of record (`search._entry_matches`) matches against EXTRACTED text
 superset of extracted text EXCEPT where JSON string escaping rewrites
 characters (newline/tab/quote/backslash become \\n \\t \\" \\\\) — a pattern
 that needs to match one of those can miss in raw bytes what the matcher finds
-in extracted text. `rg_safe` gates exactly those patterns to the scan-all
-path, so the prefilter can only ever over-select, never drop a true hit.
+in extracted text. `raw_patterns` has the scanner look for plain text those
+patterns require instead, and sends one without any to the scan-all path, so
+the prefilter can only ever over-select, never drop a true hit.
 """
 
 from __future__ import annotations
@@ -26,16 +27,18 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional, Protocol, Sequence
+from re import _parser  # type: ignore[attr-defined]
+from typing import Any, Callable, Iterable, Iterator, Optional, Protocol, Sequence
 
 import orjson
 from fastmcp.exceptions import ToolError
 
-from . import logs
+from . import logs, work
 from ._project_visibility import is_hidden_path
 from ._claude_paths import encodes
 from .parser import best_copy_first, report_damaged
@@ -613,13 +616,14 @@ class Corpus:
 
         LINE-granular prefilter for cross-session search: a JSONL line is one
         entry, so only these lines need parsing. A superset of the matching
-        entries under the same `rg_safe` argument as `candidate_refs`.
+        entries, by the same argument as `candidate_refs`.
 
-        Returns None when a line-level answer can't be trusted — an rg-unsafe
-        pattern, no rg on PATH, or a scan failure — and the caller falls back
-        to the file-level path.
+        Returns None when a line-level answer can't be trusted — a pattern
+        without `raw_patterns`, no rg on PATH, or a scan failure — and the caller
+        falls back to the file-level path.
         """
-        if not patterns or not all(rg_safe(p) for p in patterns):
+        raw = raw_patterns(patterns)
+        if not raw:
             return None
         logs.count_chats(len(self.refs))
         rg = _rg_path()
@@ -628,7 +632,7 @@ class Corpus:
         ref_files = [(ref, ref.transcript_files()) for ref in self.refs]
         files = [f for _, tf in ref_files for f in tf]
         try:
-            hits = RgScanner(rg).lines_with_match(patterns, files)
+            hits = RgScanner(rg).lines_with_match(raw, files)
         except ScannerError as e:
             logs.warning("line prefilter failed; reading whole files", reason=str(e))
             return None
@@ -641,19 +645,20 @@ class Corpus:
     def candidate_refs(self, patterns: Sequence[str]) -> list[SessionRef]:
         """Refs that MAY match any pattern — a superset by construction.
 
-        rg-safe patterns run through the raw-byte prefilter (rg, or the
-        streaming Python fallback when rg is missing); any rg-unsafe pattern —
-        or a scanner failure — forces scan-all, where every ref is a candidate.
+        The raw-byte prefilter (rg, or the streaming Python fallback when rg is
+        missing) runs on `raw_patterns`; a pattern that has none — or a scanner
+        failure — forces scan-all, where every ref is a candidate.
         The typed matcher (`search._entry_matches`) remains the matcher of
         record over whatever this returns.
         """
         if not self.refs or not patterns:
             return list(self.refs)
-        if not all(rg_safe(p) for p in patterns):
+        raw = raw_patterns(patterns)
+        if raw is None:
             return list(self.refs)
 
         try:
-            return [ref for ref, _ in self.matching_files(patterns)]
+            return [ref for ref, _ in self.matching_files(raw)]
         except ScannerError as e:
             logs.warning("prefilter failed; reading every transcript", reason=str(e))
             return list(self.refs)
@@ -717,6 +722,61 @@ def rg_safe(pattern: str) -> bool:
     return not _RG_UNSAFE.search(pattern)
 
 
+def raw_patterns(patterns: Sequence[str]) -> Optional[list[str]]:
+    """Patterns for the raw bytes that find every line these can match, or None.
+
+    An rg-unsafe pattern is replaced by plain text its matches must contain:
+    `foo\\s+barbaz` by `barbaz`. Reading everything is the alternative, and that
+    takes minutes where a scan takes seconds. One piece of text only, because
+    extracted text can hold an entry's fields in another order than the file.
+    """
+    raw: list[str] = []
+    for pattern in patterns:
+        if rg_safe(pattern):
+            raw.append(pattern)
+            continue
+        try:
+            texts = _required_text(_parser.parse(pattern, re.IGNORECASE))
+        except (re.error, RecursionError):
+            return None
+        if texts is None:
+            return None
+        raw += map(re.escape, texts)
+    return raw
+
+
+_MIN_TEXT = 2  # shorter text is on nearly every line
+
+
+def _required_text(parsed: Iterable[tuple[Any, Any]]) -> Optional[list[str]]:
+    """Texts of which every match contains at least one, or None if unknown."""
+    options: list[list[str]] = []
+    run = ""
+    for op, value in [*parsed, (None, None)]:
+        # Only characters that JSON writes as themselves.
+        if op is _parser.LITERAL and " " <= chr(value) <= "~" and chr(value) not in '"\\/':
+            run += chr(value)
+            continue
+        if len(run) >= _MIN_TEXT:
+            options.append([run])
+        run = ""
+        inner: Optional[list[str]] = None
+        if op is _parser.BRANCH:
+            branches = [_required_text(branch) for branch in value[1]]
+            if all(branches):
+                inner = [text for branch in branches for text in branch or ()]
+        elif op is _parser.SUBPATTERN:
+            inner = _required_text(value[3])
+        elif op is _parser.ATOMIC_GROUP:
+            inner = _required_text(value)
+        elif op in (_parser.MAX_REPEAT, _parser.MIN_REPEAT, _parser.POSSESSIVE_REPEAT):
+            inner = _required_text(value[2]) if value[0] else None
+        if inner:
+            options.append(inner)
+    # The longest text is the likeliest to be rare.
+    return max(options, key=lambda texts: min(map(len, texts)), default=None)
+
+
 @lru_cache(maxsize=1)
 def _rg_path() -> Optional[str]:
     return shutil.which("rg")
@@ -728,6 +788,8 @@ _ARGV_BUDGET = 400_000
 
 # Decoded bytes handed to rg per write when a damaged rollout is piped in.
 _PIPE_CHUNK = 1 << 17
+
+_SCAN_LIMIT = 300.0  # seconds one rg run may take
 
 
 class RgScanner:
@@ -775,7 +837,10 @@ class RgScanner:
 
         # --text: otherwise one NUL byte makes rg stop at the file's first match
         # and print a sentence in place of the offsets.
-        command = [self._rg, *flags, "--null", "--text", "--ignore-case", "--no-config"]
+        command = [
+            self._rg, *flags, "--threads", str(work.SCAN_THREADS),
+            "--null", "--text", "--ignore-case", "--no-config",
+        ]
         for p in patterns:
             command += ["--regexp", p]
 
@@ -825,15 +890,27 @@ class RgScanner:
 
         The errors can quote the patterns, so they must not be logged.
         """
+        deadline = time.monotonic() + _SCAN_LIMIT
         try:
-            proc = subprocess.run(
-                command, stdin=subprocess.DEVNULL, capture_output=True, timeout=300
+            rg = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
         except OSError as e:
             raise ScannerError(str(e))
-        except subprocess.SubprocessError as e:
-            raise ScannerError(f"rg failed: {type(e).__name__}")
-        return proc.returncode, os.fsdecode(proc.stdout), os.fsdecode(proc.stderr)
+        with rg:
+            try:
+                while True:
+                    work.check()
+                    try:
+                        output, errors = rg.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() > deadline:
+                            raise ScannerError("rg took too long") from None
+            except BaseException:
+                rg.kill()
+                raise
+        return rg.returncode, os.fsdecode(output), os.fsdecode(errors)
 
     @staticmethod
     def _search_readable_part(command: list[str], path: Path) -> str:
@@ -848,6 +925,7 @@ class RgScanner:
                 try:
                     # read1, so the text before the damage is searched, not discarded.
                     while chunk := stream.read1(_PIPE_CHUNK):  # type: ignore[attr-defined]
+                        work.check()
                         rg.stdin.write(chunk)
                 except RolloutDamaged:
                     report_damaged(path)
@@ -937,6 +1015,7 @@ class PyScanner:
             try:
                 with open_rollout(f) as fh:
                     for raw in fh:
+                        work.check()
                         line = raw.decode("utf-8", errors="replace")
                         if any(rx.search(line) for rx in compiled):
                             hits.add(f)
