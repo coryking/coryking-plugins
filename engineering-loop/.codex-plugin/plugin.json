@@ -1,7 +1,7 @@
 {
   "name": "engineering-loop",
-  "version": "0.9.5",
-  "description": "Code review, instruction maintenance, research agents, and session closeout for solo development.",
+  "version": "0.10.0",
+  "description": "Code and architecture review, instruction maintenance, research agents, and session closeout for solo development.",
   "author": {
     "name": "Cory King"
   },
@@ -11,7 +11,7 @@
   "interface": {
     "displayName": "Engineering Loop",
     "shortDescription": "Review work and close sessions cleanly",
-    "longDescription": "Review changes, maintain agent instructions, and close individual sessions with their work preserved and temporary state cleaned up.",
+    "longDescription": "Review changes, assess how an architecture has scaled, maintain agent instructions, and close individual sessions with their work preserved and temporary state cleaned up.",
     "developerName": "Cory King",
     "category": "Developer Tools",
     "capabilities": [

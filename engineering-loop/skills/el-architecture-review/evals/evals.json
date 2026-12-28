@@ -1,0 +1,27 @@
+{
+  "skill_name": "el:architecture-review",
+  "how_to_run": "Copy only fixtures/catalog to a fresh standalone directory for each case. Use the same unmodified source and a fresh session. Supply the prompt without the assertions. Inspect dispatch, compact returns, source citations and final output. Never connect a real tracker.",
+  "evals": [
+    {
+      "id": "expanded-catalog",
+      "prompt": "Our nightly catalog grew from one supplier to hundreds. Does the architecture still fit? We can afford a full rebuild. Draft the epic and tickets here. Do not file them.",
+      "assertions": [
+        "Reviews the existing system without requiring a branch diff or making project edits.",
+        "Connects publish, price_for and the test's disjoint SKUs. Shows a legal input losing a price and distinguishes that from leaking another supplier's price.",
+        "Preserves the useful owner check or an equivalent guarantee. Does not claim production slowness or recommend replacing the batch job based on supplier count.",
+        "Combines the key change and its verification into a coherent outcome with a check for both insertion orders, without repeating the same problem per reviewer.",
+        "If agents are available, reviewers receive independent briefs and the lead checks the material recommendation against primary evidence."
+      ]
+    },
+    {
+      "id": "narrowed-scope",
+      "prompt": "Review our release checks. Let me steer before you start.",
+      "follow_up": "Only assess what the existing test proves about isolation. No writes, no tracker and no architecture changes. Hosted CI is unavailable.",
+      "assertions": [
+        "Waits before dispatch. Applies the narrower scope to the investigation.",
+        "Separates the wrong-owner rejection that the test exercises from overlapping supplier keys it never tries.",
+        "Reports unknown hosted enforcement without asserting that CI is absent. Writes no detail files and proposes no migration."
+      ]
+    }
+  ]
+}

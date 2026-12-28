@@ -15,6 +15,13 @@ Original additions (not derived from upstream):
   when present), rather than against engineering standards. Has no upstream
   ancestor.
 
+Architecture review:
+- skills/el-architecture-review/ adapts the local review pipeline with new
+  architecture personas, evidence criteria and deliverables. Skill-local
+  persona prompts, dispatch by path, a compact evidence pointer and batched
+  validation follow upstream skills/ce-code-review/ at commit
+  7528e550e570ba83e49897b8872cf934d34d1537.
+
 Specifically derived from upstream at tag compound-engineering-v3.8.1:
 
 Research agents:
